@@ -1,0 +1,25 @@
+{
+  "name": "sim-editor",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Interactive 3D scene viewer and editor for Meta Quest 3 and Apple Vision Pro backed by Blender",
+  "scripts": {
+    "dev": "node scripts/ensure-cert.mjs && vite",
+    "dev:http": "SIMEDITOR_HTTP=1 vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "node scripts/ensure-cert.mjs && vite preview --host",
+    "typecheck": "tsc --noEmit",
+    "cert:regen": "node scripts/ensure-cert.mjs --force",
+    "scene:starter": "node scripts/run-blender.mjs blender/create_starter_scene.py",
+    "scene:export": "node scripts/run-blender.mjs blender/export_glb.py"
+  },
+  "dependencies": {
+    "three": "^0.175.0"
+  },
+  "devDependencies": {
+    "@types/three": "^0.175.0",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.2"
+  }
+}

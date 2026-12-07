@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+    <title>SimEditor — WebXR Scene Viewer</title>
+  </head>
+  <body>
+    <div id="app">
+      <div id="hud">
+        <div class="hud-header">
+          <div>
+            <h1>SimEditor</h1>
+            <p id="scene-status" class="status">Loading scene…</p>
+          </div>
+          <div class="xr-actions">
+            <button id="btn-notes-toggle" class="btn btn-secondary">Notes (0)</button>
+            <button id="btn-enter-vr" class="btn btn-primary" disabled>Checking VR…</button>
+            <button id="btn-enter-ar" class="btn btn-secondary" hidden>Enter Passthrough</button>
+          </div>
+        </div>
+
+        <aside id="notes-panel" class="notes-panel" hidden>
+          <div class="notes-panel-header">
+            <span>Marked Objects</span>
+            <button id="btn-clear-notes" class="btn-link" type="button">Clear all</button>
+          </div>
+          <div id="notes-list" class="notes-list"></div>
+        </aside>
+
+        <div class="hud-footer">
+          <div id="controls-hint" class="hint">
+            Quest 3: Pinch fingers or pull Trigger to mark · A/X to gaze-mark · B/Y to undo · Desktop: Click object to mark
+          </div>
+          <div id="scene-meta" class="meta"></div>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
