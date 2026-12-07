@@ -11,6 +11,7 @@
     "preview": "node scripts/ensure-cert.mjs && vite preview --host",
     "typecheck": "tsc --noEmit",
     "cert:regen": "node scripts/ensure-cert.mjs --force",
+    "whisper:setup": "node scripts/setup-whisper.mjs",
     "scene:starter": "node scripts/run-blender.mjs blender/create_starter_scene.py",
     "scene:export": "node scripts/run-blender.mjs blender/export_glb.py"
   },

@@ -16,10 +16,14 @@ Interactive 3D scene viewer and editor backed by **Blender** and served from mac
 # 1. Install dependencies
 npm install
 
-# 2. Generate the starter Blender scene (scenes/starter.blend -> public/scenes/active.glb)
+# 2. (Optional) Set up local voice dictation on macOS via whisper-cpp
+brew install whisper-cpp ffmpeg
+npm run whisper:setup
+
+# 3. Generate the starter Blender scene (scenes/starter.blend -> public/scenes/active.glb)
 npm run scene:starter
 
-# 3. Start the local HTTPS server for Meta Quest 3 & desktop preview
+# 4. Start the local HTTPS server for Meta Quest 3 & desktop preview
 npm run dev
 ```
 

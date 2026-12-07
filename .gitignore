@@ -4,8 +4,9 @@ node_modules/
 # Build output
 dist/
 
-# Local dev HTTPS certificates
+# Local dev HTTPS certificates & local speech models
 .certs/
+.models/
 
 # Blender backup files
 *.blend1

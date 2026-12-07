@@ -110,6 +110,18 @@ canvas {
   background: rgba(38, 46, 61, 0.9);
 }
 
+.btn-recording {
+  background: rgba(232, 67, 85, 0.92);
+  border-color: rgba(255, 148, 160, 0.7);
+  color: #ffffff;
+}
+
+.btn-transcribing {
+  background: rgba(217, 138, 28, 0.9);
+  border-color: rgba(255, 209, 133, 0.65);
+  color: #ffffff;
+}
+
 .btn-link {
   background: transparent;
   border: none;

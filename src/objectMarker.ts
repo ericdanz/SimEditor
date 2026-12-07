@@ -39,6 +39,7 @@ export class ObjectMarker {
   private readonly xrLocomotion: XRLocomotion;
   private readonly onMarked?: (note: SceneNote) => void;
   private readonly onHoverChanged?: (objectName: string | null) => void;
+  private readonly onBeforeMark?: () => boolean;
 
   private readonly raycaster = new THREE.Raycaster();
   private readonly tempMatrix = new THREE.Matrix4();
@@ -66,6 +67,8 @@ export class ObjectMarker {
     xrLocomotion: XRLocomotion;
     onMarked?: (note: SceneNote) => void;
     onHoverChanged?: (objectName: string | null) => void;
+    /** Return true to consume the select/click action (e.g., to stop active voice recording). */
+    onBeforeMark?: () => boolean;
   }) {
     this.renderer = options.renderer;
     this.camera = options.camera;
@@ -74,6 +77,7 @@ export class ObjectMarker {
     this.xrLocomotion = options.xrLocomotion;
     this.onMarked = options.onMarked;
     this.onHoverChanged = options.onHoverChanged;
+    this.onBeforeMark = options.onBeforeMark;
 
     this.raycaster.far = MAX_PICK_DISTANCE;
 
@@ -117,6 +121,10 @@ export class ObjectMarker {
         const prev = this.lastMarkTimeBySlot.get(slot.index) ?? 0;
         if (now - prev < PINCH_COOLDOWN_MS) return;
         this.lastMarkTimeBySlot.set(slot.index, now);
+
+        if (this.onBeforeMark?.()) {
+          return;
+        }
 
         const inputSource = (event.data as XRInputSource | undefined) ?? slot.inputSource;
         const isHand = Boolean(inputSource?.hand);
@@ -166,6 +174,10 @@ export class ObjectMarker {
       const dy = event.clientY - this.pointerDownPos.y;
       // Ignore orbit drags
       if (Math.hypot(dx, dy) > 5) return;
+
+      if (this.onBeforeMark?.()) {
+        return;
+      }
 
       const rect = dom.getBoundingClientRect();
       this.pointerNdc.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;

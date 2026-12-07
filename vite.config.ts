@@ -1,15 +1,20 @@
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { defineConfig, type Plugin, type ViteDevServer } from 'vite';
+
+const execFileAsync = promisify(execFile);
 
 const CERT_DIR = path.resolve(process.cwd(), '.certs');
 const KEY_PATH = path.join(CERT_DIR, 'dev-key.pem');
 const CERT_PATH = path.join(CERT_DIR, 'dev-cert.pem');
 const SCENES_DIR = path.resolve(process.cwd(), 'public', 'scenes');
 const NOTES_FILE = path.resolve(process.cwd(), 'scenes', 'notes.json');
+const MODELS_DIR = path.resolve(process.cwd(), '.models');
 
 interface StoredNote {
   id: string;
@@ -39,6 +44,60 @@ function getLanIps(): string[] {
   return ips;
 }
 
+function resolveBinary(envVar: string, candidates: string[]): string | null {
+  const fromEnv = process.env[envVar];
+  if (fromEnv && fs.existsSync(fromEnv)) return fromEnv;
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function resolveWhisperModel(): string | null {
+  if (process.env.WHISPER_MODEL_PATH && fs.existsSync(process.env.WHISPER_MODEL_PATH)) {
+    return process.env.WHISPER_MODEL_PATH;
+  }
+  const preferred = [
+    path.join(MODELS_DIR, 'ggml-base.en.bin'),
+    path.join(MODELS_DIR, 'ggml-small.en.bin'),
+    path.join(MODELS_DIR, 'ggml-large-v3-turbo.bin'),
+  ];
+  for (const p of preferred) {
+    if (fs.existsSync(p)) return p;
+  }
+  if (fs.existsSync(MODELS_DIR)) {
+    const anyBin = fs.readdirSync(MODELS_DIR).find((f) => f.endsWith('.bin'));
+    if (anyBin) return path.join(MODELS_DIR, anyBin);
+  }
+  return null;
+}
+
+function getWhisperSetup() {
+  const whisperBin = resolveBinary('WHISPER_BIN', [
+    '/opt/homebrew/bin/whisper-cli',
+    '/usr/local/bin/whisper-cli',
+  ]);
+  const ffmpegBin = resolveBinary('FFMPEG_BIN', [
+    '/opt/homebrew/bin/ffmpeg',
+    '/usr/local/bin/ffmpeg',
+  ]);
+  const modelPath = resolveWhisperModel();
+  return {
+    whisperBin,
+    ffmpegBin,
+    modelPath,
+    ready: Boolean(whisperBin && ffmpegBin && modelPath),
+  };
+}
+
+function cleanWhisperText(raw: string): string {
+  return raw
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function readNotes(): StoredNote[] {
   try {
     if (!fs.existsSync(NOTES_FILE)) return [];
@@ -60,20 +119,28 @@ function writeNotes(notes: StoredNote[], server: ViteDevServer): void {
   });
 }
 
-function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+function readBufferBody(req: IncomingMessage, maxBytes = 15 * 1024 * 1024): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
-    req.on('data', (chunk: Buffer) => chunks.push(chunk));
-    req.on('end', () => {
-      try {
-        const text = Buffer.concat(chunks).toString('utf8').trim();
-        resolve(text ? (JSON.parse(text) as Record<string, unknown>) : {});
-      } catch (err) {
-        reject(err);
+    let total = 0;
+    req.on('data', (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        reject(new Error('Audio payload too large'));
+        req.destroy();
+        return;
       }
+      chunks.push(chunk);
     });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('error', reject);
   });
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const buf = await readBufferBody(req, 1024 * 1024);
+  const text = buf.toString('utf8').trim();
+  return text ? (JSON.parse(text) as Record<string, unknown>) : {};
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
@@ -83,9 +150,18 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.end(JSON.stringify(payload));
 }
 
+function extensionFromContentType(contentType: string | undefined): string {
+  const ct = (contentType || '').toLowerCase();
+  if (ct.includes('mp4') || ct.includes('m4a')) return '.m4a';
+  if (ct.includes('ogg')) return '.ogg';
+  if (ct.includes('wav')) return '.wav';
+  return '.webm';
+}
+
 /**
- * Watches public/scenes/*.glb for live headset hot-reload and provides a local
- * /api/notes endpoint backed by scenes/notes.json with live WebSocket sync.
+ * Watches public/scenes/*.glb for live headset hot-reload, provides a local
+ * /api/notes endpoint backed by scenes/notes.json, and provides local
+ * /api/transcribe speech-to-text powered by whisper-cpp + ffmpeg.
  */
 function simEditorServerPlugin(): Plugin {
   return {
@@ -117,6 +193,97 @@ function simEditorServerPlugin(): Plugin {
       server.watcher.on('add', notifyScene);
       server.watcher.on('change', notifyScene);
 
+      // Local Speech-to-Text API (/api/transcribe)
+      server.middlewares.use('/api/transcribe', async (req, res, next) => {
+        const url = new URL(req.url ?? '/', 'https://localhost');
+        const subPath = url.pathname.replace(/^\/+|\/+$/g, '');
+
+        if (req.method === 'GET' && subPath === 'status') {
+          const setup = getWhisperSetup();
+          sendJson(res, 200, {
+            ready: setup.ready,
+            model: setup.modelPath ? path.basename(setup.modelPath) : null,
+            hasWhisper: Boolean(setup.whisperBin),
+            hasFfmpeg: Boolean(setup.ffmpegBin),
+          });
+          return;
+        }
+
+        if (req.method === 'POST' && !subPath) {
+          const setup = getWhisperSetup();
+          if (!setup.ready || !setup.whisperBin || !setup.ffmpegBin || !setup.modelPath) {
+            sendJson(res, 503, {
+              error:
+                'Local Whisper not ready. Install whisper-cpp (brew install whisper-cpp) and run npm run whisper:setup.',
+            });
+            return;
+          }
+
+          const startedAt = Date.now();
+          const id = crypto.randomUUID();
+          const inputExt = extensionFromContentType(req.headers['content-type']);
+          const inputPath = path.join(os.tmpdir(), `simeditor-audio-${id}${inputExt}`);
+          const wavPath = path.join(os.tmpdir(), `simeditor-audio-${id}.wav`);
+
+          try {
+            const audioBuf = await readBufferBody(req);
+            if (audioBuf.length < 100) {
+              sendJson(res, 400, { error: 'Empty audio recording' });
+              return;
+            }
+
+            fs.writeFileSync(inputPath, audioBuf);
+
+            // Convert browser WebM/MP4/OGG audio into 16kHz mono PCM WAV for whisper-cli
+            await execFileAsync(setup.ffmpegBin, [
+              '-y',
+              '-loglevel',
+              'error',
+              '-i',
+              inputPath,
+              '-ar',
+              '16000',
+              '-ac',
+              '1',
+              '-c:a',
+              'pcm_s16le',
+              wavPath,
+            ]);
+
+            const { stdout } = await execFileAsync(setup.whisperBin, [
+              '-m',
+              setup.modelPath,
+              '-f',
+              wavPath,
+              '-nt',
+              '-np',
+              '-l',
+              'en',
+            ]);
+
+            const text = cleanWhisperText(stdout);
+            const durationMs = Date.now() - startedAt;
+            server.config.logger.info(
+              `[SimEditor] Transcribed (${durationMs}ms): ${text ? `"${text}"` : '(no speech)'}`
+            );
+            sendJson(res, 200, { text, durationMs });
+          } catch (err) {
+            server.config.logger.error(`[SimEditor] Transcription failed: ${(err as Error).message}`);
+            sendJson(res, 500, { error: (err as Error).message });
+          } finally {
+            try {
+              if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath);
+              if (fs.existsSync(wavPath)) fs.unlinkSync(wavPath);
+            } catch {
+              // Ignore temp cleanup errors
+            }
+          }
+          return;
+        }
+
+        next();
+      });
+
       // Local REST API for spatial object notes
       server.middlewares.use('/api/notes', async (req, res, next) => {
         try {
@@ -131,32 +298,59 @@ function simEditorServerPlugin(): Plugin {
           if (req.method === 'POST' && !idMatch) {
             const body = await readJsonBody(req);
             const notes = readNotes();
-            const nextNumber = notes.reduce((max, n) => Math.max(max, n.number || 0), 0) + 1;
             const objectName =
               typeof body.objectName === 'string' && body.objectName.trim()
                 ? body.objectName.trim()
                 : 'Object';
+            const simId =
+              typeof body.simId === 'string' && body.simId.trim() ? body.simId.trim() : undefined;
+            const simCategory =
+              typeof body.simCategory === 'string' ? body.simCategory : undefined;
+            const worldPosition: [number, number, number] = Array.isArray(body.worldPosition)
+              ? (body.worldPosition.slice(0, 3).map(Number) as [number, number, number])
+              : [0, 1, 0];
+            const surfaceNormal: [number, number, number] = Array.isArray(body.surfaceNormal)
+              ? (body.surfaceNormal.slice(0, 3).map(Number) as [number, number, number])
+              : [0, 1, 0];
+            const localPosition = Array.isArray(body.localPosition)
+              ? (body.localPosition.slice(0, 3).map(Number) as [number, number, number])
+              : undefined;
+            const incomingText =
+              typeof body.text === 'string' && body.text.trim() ? body.text.trim() : undefined;
+            const source = typeof body.source === 'string' ? body.source : 'desktop-click';
+
+            // Enforce one comment bubble per object (match by simId, or fallback to objectName)
+            const existing = notes.find((n) =>
+              simId ? n.simId === simId : !n.simId && n.objectName === objectName
+            );
+
+            if (existing) {
+              existing.worldPosition = worldPosition;
+              existing.surfaceNormal = surfaceNormal;
+              if (localPosition) existing.localPosition = localPosition;
+              if (incomingText) existing.text = incomingText;
+              existing.source = source;
+              writeNotes(notes, server);
+              server.config.logger.info(
+                `[SimEditor] Updated #${existing.number} ${existing.objectName} (${existing.source})`
+              );
+              sendJson(res, 200, { note: existing, notes, updated: true });
+              return;
+            }
+
+            const nextNumber = notes.reduce((max, n) => Math.max(max, n.number || 0), 0) + 1;
 
             const newNote: StoredNote = {
               id: crypto.randomUUID(),
               number: nextNumber,
               objectName,
-              simId: typeof body.simId === 'string' ? body.simId : undefined,
-              simCategory: typeof body.simCategory === 'string' ? body.simCategory : undefined,
-              worldPosition: Array.isArray(body.worldPosition)
-                ? (body.worldPosition.slice(0, 3).map(Number) as [number, number, number])
-                : [0, 1, 0],
-              surfaceNormal: Array.isArray(body.surfaceNormal)
-                ? (body.surfaceNormal.slice(0, 3).map(Number) as [number, number, number])
-                : [0, 1, 0],
-              localPosition: Array.isArray(body.localPosition)
-                ? (body.localPosition.slice(0, 3).map(Number) as [number, number, number])
-                : undefined,
-              text:
-                typeof body.text === 'string' && body.text.trim()
-                  ? body.text.trim()
-                  : 'Marked for review',
-              source: typeof body.source === 'string' ? body.source : 'desktop-click',
+              simId,
+              simCategory,
+              worldPosition,
+              surfaceNormal,
+              localPosition,
+              text: incomingText ?? 'Marked for review',
+              source,
               createdAt: new Date().toISOString(),
             };
 
@@ -165,7 +359,7 @@ function simEditorServerPlugin(): Plugin {
             server.config.logger.info(
               `[SimEditor] Marked #${newNote.number} ${newNote.objectName} (${newNote.source})`
             );
-            sendJson(res, 201, { note: newNote, notes });
+            sendJson(res, 201, { note: newNote, notes, updated: false });
             return;
           }
 
@@ -213,6 +407,7 @@ function simEditorServerPlugin(): Plugin {
         const port = typeof address === 'object' && address ? address.port : 5173;
         const protocol = server.config.server.https ? 'https' : 'http';
         const ips = getLanIps();
+        const whisper = getWhisperSetup();
 
         console.log('\n  [SimEditor] Meta Quest 3 connection URLs:');
         if (ips.length > 0) {
@@ -223,7 +418,14 @@ function simEditorServerPlugin(): Plugin {
           console.log(`    Local:  ${protocol}://localhost:${port}`);
         }
         console.log(
-          `    USB:    adb reverse tcp:${port} tcp:${port}  ->  ${protocol}://localhost:${port}\n`
+          `    USB:    adb reverse tcp:${port} tcp:${port}  ->  ${protocol}://localhost:${port}`
+        );
+        console.log(
+          `    Voice:  ${
+            whisper.ready
+              ? `Local Whisper ready (${path.basename(whisper.modelPath!)})`
+              : 'Not configured (run brew install whisper-cpp && npm run whisper:setup)'
+          }\n`
         );
       });
     },

@@ -6,6 +6,7 @@ import { DesktopControls } from './desktopControls';
 import { ObjectMarker } from './objectMarker';
 import { SceneManager } from './sceneLoader';
 import type { SceneNote } from './types';
+import { VoiceRecorder } from './voiceRecorder';
 import { XRLocomotion } from './xrLocomotion';
 
 const DEFAULT_SCENE_URL = '/scenes/active.glb';
@@ -14,6 +15,7 @@ const VR_BACKGROUND_COLOR = new THREE.Color('#131722');
 const appRoot = document.getElementById('app')!;
 const statusEl = document.getElementById('scene-status')!;
 const metaEl = document.getElementById('scene-meta')!;
+const voiceToggleBtn = document.getElementById('btn-voice-toggle') as HTMLButtonElement;
 const enterVrBtn = document.getElementById('btn-enter-vr') as HTMLButtonElement;
 const enterArBtn = document.getElementById('btn-enter-ar') as HTMLButtonElement;
 const notesToggleBtn = document.getElementById('btn-notes-toggle') as HTMLButtonElement;
@@ -60,17 +62,15 @@ sunLight.shadow.camera.bottom = -shadowExtent;
 sunLight.shadow.bias = -0.0005;
 scene.add(sunLight);
 
-// Subtle warm accent near the starter floor lamp corner
 const lampFill = new THREE.PointLight(0xffcf8b, 1.4, 8, 2);
 lampFill.position.set(-2.75, 1.72, -2.75);
 scene.add(lampFill);
 
-// Reference floor grid outside the room for spatial orientation
 const grid = new THREE.GridHelper(20, 20, 0x2c3445, 0x1d2330);
 grid.position.y = -0.002;
 scene.add(grid);
 
-// 3. Camera, XR Player Rig, Desktop Controls, Scene Loader, and Comment Bubbles
+// 3. Camera, XR Rig, Controls, Scene Loader, Bubbles, and Local Voice Dictation
 const camera = new THREE.PerspectiveCamera(
   65,
   window.innerWidth / window.innerHeight,
@@ -81,10 +81,105 @@ const camera = new THREE.PerspectiveCamera(
 const sceneManager = new SceneManager(scene);
 const commentBubbles = new CommentBubbleManager(scene);
 
+let whisperReady = false;
+let voiceEnabled = true;
+let activeDictationNoteId: string | null = null;
+
+function updateVoiceButton(): void {
+  voiceToggleBtn.classList.remove('btn-recording', 'btn-transcribing');
+
+  if (!whisperReady) {
+    voiceToggleBtn.textContent = 'Voice: Setup Needed';
+    voiceToggleBtn.disabled = true;
+    return;
+  }
+
+  voiceToggleBtn.disabled = false;
+  if (voiceRecorder.currentPhase === 'listening') {
+    voiceToggleBtn.textContent = 'Listening… (Tap to Stop)';
+    voiceToggleBtn.classList.add('btn-recording');
+  } else if (voiceRecorder.currentPhase === 'transcribing') {
+    voiceToggleBtn.textContent = 'Transcribing…';
+    voiceToggleBtn.classList.add('btn-transcribing');
+  } else {
+    voiceToggleBtn.textContent = voiceEnabled ? 'Voice: On' : 'Voice: Off';
+  }
+}
+
+const voiceRecorder = new VoiceRecorder({
+  onPhaseChange: (phase) => {
+    updateVoiceButton();
+    if (!activeDictationNoteId) return;
+    if (phase === 'listening') {
+      commentBubbles.setBubbleVisualState(activeDictationNoteId, 'listening');
+    } else if (phase === 'transcribing') {
+      commentBubbles.setBubbleVisualState(activeDictationNoteId, 'transcribing');
+    } else {
+      commentBubbles.setBubbleVisualState(activeDictationNoteId, 'normal');
+    }
+  },
+});
+
+async function checkWhisperStatus(): Promise<void> {
+  try {
+    const res = await fetch('/api/transcribe/status');
+    if (!res.ok) return;
+    const data = (await res.json()) as { ready?: boolean; model?: string };
+    whisperReady = Boolean(data.ready);
+  } catch {
+    whisperReady = false;
+  }
+  updateVoiceButton();
+}
+
+async function dictateForNote(note: SceneNote): Promise<void> {
+  if (!voiceEnabled || !whisperReady) return;
+  if (voiceRecorder.currentPhase !== 'idle') return;
+
+  activeDictationNoteId = note.id;
+  const label = formatObjectName(note.objectName);
+  setStatus(`Listening for #${note.number} ${label}…`);
+
+  try {
+    const result = await voiceRecorder.recordAndTranscribe();
+    if (result && result.text) {
+      await commentBubbles.updateNoteText(note.id, result.text);
+      setStatus(`#${note.number} ${label}: "${result.text}" (${result.durationMs}ms)`);
+    } else {
+      setStatus(`Marked #${note.number} ${label} (no speech detected)`);
+    }
+  } catch (err) {
+    console.error('[SimEditor] Voice dictation error:', err);
+    setStatus(`Voice error: ${(err as Error).message}`, true);
+  } finally {
+    if (activeDictationNoteId) {
+      commentBubbles.setBubbleVisualState(activeDictationNoteId, 'normal');
+      activeDictationNoteId = null;
+    }
+    updateVoiceButton();
+  }
+}
+
+voiceToggleBtn.addEventListener('click', () => {
+  if (voiceRecorder.isRecording) {
+    voiceRecorder.stopRecording();
+    return;
+  }
+  voiceEnabled = !voiceEnabled;
+  if (voiceEnabled) {
+    void voiceRecorder.warmUpPermission();
+  }
+  updateVoiceButton();
+});
+
 let objectMarker: ObjectMarker | null = null;
 
 const xrLocomotion = new XRLocomotion(renderer, camera, new THREE.Vector3(0, 0, 2.3), {
   onGazeMark: () => {
+    if (voiceRecorder.isRecording) {
+      voiceRecorder.stopRecording();
+      return;
+    }
     void objectMarker?.markFromGaze();
   },
   onUndoNote: () => {
@@ -113,8 +208,24 @@ objectMarker = new ObjectMarker({
   sceneRoot: sceneManager.root,
   bubbles: commentBubbles,
   xrLocomotion,
+  onBeforeMark: () => {
+    // Pinching/clicking again while recording finishes dictation early
+    if (voiceRecorder.isRecording) {
+      voiceRecorder.stopRecording();
+      return true;
+    }
+    // Ignore accidental marks while Whisper is actively transcribing (~300ms)
+    if (voiceRecorder.currentPhase === 'transcribing') {
+      return true;
+    }
+    return false;
+  },
   onMarked: (note) => {
-    setStatus(`Marked #${note.number} ${formatObjectName(note.objectName)}`);
+    if (voiceEnabled && whisperReady) {
+      void dictateForNote(note);
+    } else {
+      setStatus(`Marked #${note.number} ${formatObjectName(note.objectName)}`);
+    }
   },
   onHoverChanged: (name) => {
     hoveredObjectLabel = name;
@@ -130,7 +241,8 @@ function renderNotesList(notes: SceneNote[]): void {
   if (notes.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'notes-empty';
-    empty.textContent = 'Pinch an object in Quest 3 or click any object on desktop to add a comment bubble.';
+    empty.textContent =
+      'Pinch an object in Quest 3 or click any object on desktop, then speak your comment.';
     notesListEl.appendChild(empty);
     return;
   }
@@ -221,6 +333,7 @@ async function loadActiveScene(url: string, cacheBust = false): Promise<void> {
 
 void loadActiveScene(getRequestedSceneUrl());
 void commentBubbles.loadFromServer();
+void checkWhisperStatus();
 
 if (import.meta.hot) {
   import.meta.hot.on('simeditor:scene-updated', (payload: { url: string }) => {
@@ -250,6 +363,11 @@ async function startXRSession(mode: XRSessionMode): Promise<void> {
   }
 
   try {
+    // Request mic permission before entering VR so Quest Browser won't pop up a 2D prompt inside VR
+    if (voiceEnabled && whisperReady && !voiceRecorder.hasMicPermission) {
+      await voiceRecorder.warmUpPermission();
+    }
+
     const session = await navigator.xr.requestSession(mode, {
       optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking'],
     });
@@ -257,7 +375,6 @@ async function startXRSession(mode: XRSessionMode): Promise<void> {
     activeSession = session;
     activeMode = mode;
 
-    // Reset desktop camera offset before XR takes control of camera pose
     camera.position.set(0, 0, 0);
     camera.rotation.set(0, 0, 0);
     xrLocomotion.reset(new THREE.Vector3(0, 0, 2.3));
