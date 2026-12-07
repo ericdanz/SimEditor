@@ -6,6 +6,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { defineConfig, type Plugin, type ViteDevServer } from 'vite';
+import {
+  applyNoteWithAstra,
+  archiveResolvedNote,
+  getEditorStatus,
+  undoSceneRevision,
+} from './scripts/scene-editor.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -27,6 +33,10 @@ interface StoredNote {
   localPosition?: [number, number, number];
   text: string;
   source: string;
+  status: 'open' | 'applying' | 'applied' | 'resolved' | 'error';
+  lastRevisionId?: string;
+  lastSummary?: string;
+  lastError?: string;
   createdAt: string;
 }
 
@@ -103,7 +113,11 @@ function readNotes(): StoredNote[] {
     if (!fs.existsSync(NOTES_FILE)) return [];
     const raw = fs.readFileSync(NOTES_FILE, 'utf8');
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((n: StoredNote) => ({
+      ...n,
+      status: n.status || 'open',
+    }));
   } catch {
     return [];
   }
@@ -126,7 +140,7 @@ function readBufferBody(req: IncomingMessage, maxBytes = 15 * 1024 * 1024): Prom
     req.on('data', (chunk: Buffer) => {
       total += chunk.length;
       if (total > maxBytes) {
-        reject(new Error('Audio payload too large'));
+        reject(new Error('Payload too large'));
         req.destroy();
         return;
       }
@@ -159,9 +173,9 @@ function extensionFromContentType(contentType: string | undefined): string {
 }
 
 /**
- * Watches public/scenes/*.glb for live headset hot-reload, provides a local
- * /api/notes endpoint backed by scenes/notes.json, and provides local
- * /api/transcribe speech-to-text powered by whisper-cpp + ffmpeg.
+ * Watches public/scenes/*.glb for live headset hot-reload, provides local
+ * /api/notes persistence, /api/transcribe (whisper-cpp), and /api/editor
+ * (Astra via amp CLI -> headless Blender -> snapshot undo).
  */
 function simEditorServerPlugin(): Plugin {
   return {
@@ -192,6 +206,41 @@ function simEditorServerPlugin(): Plugin {
 
       server.watcher.on('add', notifyScene);
       server.watcher.on('change', notifyScene);
+
+      // Editor / Astra status endpoint
+      server.middlewares.use('/api/editor', (req, res, next) => {
+        const url = new URL(req.url ?? '/', 'https://localhost');
+        const subPath = url.pathname.replace(/^\/+|\/+$/g, '');
+        if (req.method === 'GET' && subPath === 'status') {
+          sendJson(res, 200, getEditorStatus());
+          return;
+        }
+        next();
+      });
+
+      // Global Scene Undo endpoint
+      server.middlewares.use('/api/scene/undo', async (req, res, next) => {
+        if (req.method !== 'POST') {
+          next();
+          return;
+        }
+        try {
+          const result = await undoSceneRevision(undefined, server.config.logger);
+          const notes = readNotes();
+          for (const note of notes) {
+            if (result.undoneNoteIds.includes(note.id)) {
+              note.status = 'open';
+              note.lastRevisionId = undefined;
+              note.lastSummary = undefined;
+              note.lastError = undefined;
+            }
+          }
+          writeNotes(notes, server);
+          sendJson(res, 200, { ok: true, revision: result.revision, notes });
+        } catch (err) {
+          sendJson(res, 400, { error: (err as Error).message });
+        }
+      });
 
       // Local Speech-to-Text API (/api/transcribe)
       server.middlewares.use('/api/transcribe', async (req, res, next) => {
@@ -234,7 +283,6 @@ function simEditorServerPlugin(): Plugin {
 
             fs.writeFileSync(inputPath, audioBuf);
 
-            // Convert browser WebM/MP4/OGG audio into 16kHz mono PCM WAV for whisper-cli
             await execFileAsync(setup.ffmpegBin, [
               '-y',
               '-loglevel',
@@ -268,7 +316,9 @@ function simEditorServerPlugin(): Plugin {
             );
             sendJson(res, 200, { text, durationMs });
           } catch (err) {
-            server.config.logger.error(`[SimEditor] Transcription failed: ${(err as Error).message}`);
+            server.config.logger.error(
+              `[SimEditor] Transcription failed: ${(err as Error).message}`
+            );
             sendJson(res, 500, { error: (err as Error).message });
           } finally {
             try {
@@ -284,14 +334,111 @@ function simEditorServerPlugin(): Plugin {
         next();
       });
 
-      // Local REST API for spatial object notes
+      // Local REST API for spatial object notes & Astra actions
       server.middlewares.use('/api/notes', async (req, res, next) => {
         try {
           const url = new URL(req.url ?? '/', 'https://localhost');
-          const idMatch = url.pathname.replace(/^\/+|\/+$/g, '');
+          const parts = url.pathname
+            .replace(/^\/+|\/+$/g, '')
+            .split('/')
+            .filter(Boolean);
+          const idMatch = parts[0] || '';
+          const action = parts[1] || '';
 
           if (req.method === 'GET' && !idMatch) {
             sendJson(res, 200, { notes: readNotes() });
+            return;
+          }
+
+          // POST /api/notes/:id/apply — send comment to Astra via amp CLI and hot-reload scene
+          if (req.method === 'POST' && idMatch && action === 'apply') {
+            const notes = readNotes();
+            const target = notes.find((n) => n.id === idMatch);
+            if (!target) {
+              sendJson(res, 404, { error: 'Note not found' });
+              return;
+            }
+
+            target.status = 'applying';
+            target.lastError = undefined;
+            writeNotes(notes, server);
+
+            try {
+              const revision = await applyNoteWithAstra(target, server.config.logger);
+              const latestNotes = readNotes();
+              const latestTarget = latestNotes.find((n) => n.id === idMatch);
+              if (latestTarget) {
+                latestTarget.status = 'applied';
+                latestTarget.lastRevisionId = revision.revisionId;
+                latestTarget.lastSummary = revision.summary;
+                latestTarget.lastError = undefined;
+                writeNotes(latestNotes, server);
+              }
+              sendJson(res, 200, {
+                note: latestTarget ?? target,
+                revision,
+                notes: latestNotes,
+              });
+            } catch (err) {
+              const latestNotes = readNotes();
+              const latestTarget = latestNotes.find((n) => n.id === idMatch);
+              if (latestTarget) {
+                latestTarget.status = 'error';
+                latestTarget.lastError = (err as Error).message;
+                writeNotes(latestNotes, server);
+              }
+              sendJson(res, 500, {
+                error: (err as Error).message,
+                note: latestTarget ?? target,
+                notes: latestNotes,
+              });
+            }
+            return;
+          }
+
+          // POST /api/notes/:id/resolve — archive and remove comment bubble
+          if (req.method === 'POST' && idMatch && action === 'resolve') {
+            const notes = readNotes();
+            const target = notes.find((n) => n.id === idMatch);
+            if (!target) {
+              sendJson(res, 404, { error: 'Note not found' });
+              return;
+            }
+            archiveResolvedNote(target);
+            const nextNotes = notes.filter((n) => n.id !== idMatch);
+            writeNotes(nextNotes, server);
+            server.config.logger.info(
+              `[SimEditor] Resolved #${target.number} ${target.objectName}`
+            );
+            sendJson(res, 200, { resolved: target, notes: nextNotes });
+            return;
+          }
+
+          // POST /api/notes/:id/undo — rollback this note's Blender snapshot and hot-reload scene
+          if (req.method === 'POST' && idMatch && action === 'undo') {
+            const notes = readNotes();
+            const target = notes.find((n) => n.id === idMatch);
+            if (!target) {
+              sendJson(res, 404, { error: 'Note not found' });
+              return;
+            }
+            if (!target.lastRevisionId) {
+              sendJson(res, 400, { error: 'This note has no applied change to undo.' });
+              return;
+            }
+
+            const result = await undoSceneRevision(target.lastRevisionId, server.config.logger);
+            const latestNotes = readNotes();
+            for (const n of latestNotes) {
+              if (result.undoneNoteIds.includes(n.id) || n.id === idMatch) {
+                n.status = 'open';
+                n.lastRevisionId = undefined;
+                n.lastSummary = undefined;
+                n.lastError = undefined;
+              }
+            }
+            writeNotes(latestNotes, server);
+            sendJson(res, 200, { ok: true, revision: result.revision, notes: latestNotes });
             return;
           }
 
@@ -328,7 +475,11 @@ function simEditorServerPlugin(): Plugin {
               existing.worldPosition = worldPosition;
               existing.surfaceNormal = surfaceNormal;
               if (localPosition) existing.localPosition = localPosition;
-              if (incomingText) existing.text = incomingText;
+              if (incomingText) {
+                existing.text = incomingText;
+                existing.status = 'open';
+                existing.lastError = undefined;
+              }
               existing.source = source;
               writeNotes(notes, server);
               server.config.logger.info(
@@ -351,6 +502,7 @@ function simEditorServerPlugin(): Plugin {
               localPosition,
               text: incomingText ?? 'Marked for review',
               source,
+              status: 'open',
               createdAt: new Date().toISOString(),
             };
 
@@ -363,7 +515,7 @@ function simEditorServerPlugin(): Plugin {
             return;
           }
 
-          if (req.method === 'PATCH' && idMatch) {
+          if (req.method === 'PATCH' && idMatch && !action) {
             const body = await readJsonBody(req);
             const notes = readNotes();
             const target = notes.find((n) => n.id === idMatch);
@@ -373,13 +525,15 @@ function simEditorServerPlugin(): Plugin {
             }
             if (typeof body.text === 'string') {
               target.text = body.text.trim() || 'Marked for review';
+              target.status = 'open';
+              target.lastError = undefined;
             }
             writeNotes(notes, server);
             sendJson(res, 200, { note: target, notes });
             return;
           }
 
-          if (req.method === 'DELETE') {
+          if (req.method === 'DELETE' && !action) {
             if (!idMatch) {
               writeNotes([], server);
               sendJson(res, 200, { notes: [] });
@@ -408,6 +562,7 @@ function simEditorServerPlugin(): Plugin {
         const protocol = server.config.server.https ? 'https' : 'http';
         const ips = getLanIps();
         const whisper = getWhisperSetup();
+        const editor = getEditorStatus();
 
         console.log('\n  [SimEditor] Meta Quest 3 connection URLs:');
         if (ips.length > 0) {
@@ -425,6 +580,13 @@ function simEditorServerPlugin(): Plugin {
             whisper.ready
               ? `Local Whisper ready (${path.basename(whisper.modelPath!)})`
               : 'Not configured (run brew install whisper-cpp && npm run whisper:setup)'
+          }`
+        );
+        console.log(
+          `    Astra:  ${
+            editor.ready
+              ? `Ready via amp CLI (${editor.model})`
+              : 'Not configured (check amp CLI and Blender)'
           }\n`
         );
       });

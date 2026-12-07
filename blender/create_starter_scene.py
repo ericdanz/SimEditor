@@ -9,6 +9,12 @@ import os
 import sys
 import bpy
 
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+from scene_utils import export_glb_and_manifest
+
 
 def clear_scene():
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -194,27 +200,24 @@ def build_starter_scene():
     add_box("Wall_Art_Frame", "wall_art_frame", "art", (0.06, 1.50, 1.05), (-3.79, 0.65, 1.62), mat_trim)
     add_box("Wall_Art_Canvas", "wall_art_canvas", "art", (0.03, 1.38, 0.93), (-3.76, 0.65, 1.62), mat_art_canvas)
 
-    # Save .blend and export .glb
+    # Save starter.blend template, active.blend working copy, and export .glb + manifest
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-    blend_path = os.path.join(repo_root, "scenes", "starter.blend")
+    starter_blend = os.path.join(repo_root, "scenes", "starter.blend")
+    active_blend = os.path.join(repo_root, "scenes", "active.blend")
     glb_path = os.path.join(repo_root, "public", "scenes", "active.glb")
+    manifest_path = os.path.join(repo_root, "scenes", "scene_manifest.json")
 
-    os.makedirs(os.path.dirname(blend_path), exist_ok=True)
+    os.makedirs(os.path.dirname(starter_blend), exist_ok=True)
     os.makedirs(os.path.dirname(glb_path), exist_ok=True)
 
-    bpy.ops.wm.save_as_mainfile(filepath=blend_path)
-    bpy.ops.export_scene.gltf(
-        filepath=glb_path,
-        export_format="GLB",
-        export_yup=True,
-        export_apply=True,
-        export_extras=True,
-        export_materials="EXPORT",
-        export_lights=False,
-    )
+    bpy.ops.wm.save_as_mainfile(filepath=starter_blend)
+    bpy.ops.wm.save_as_mainfile(filepath=active_blend)
+    export_glb_and_manifest(glb_path, manifest_path, include_lights=False)
 
-    print(f"[SimEditor] Saved Blender scene: {blend_path}")
-    print(f"[SimEditor] Exported WebXR GLB:  {glb_path}")
+    print(f"[SimEditor] Saved Blender template: {starter_blend}")
+    print(f"[SimEditor] Saved active scene:     {active_blend}")
+    print(f"[SimEditor] Exported WebXR GLB:     {glb_path}")
+    print(f"[SimEditor] Exported manifest:      {manifest_path}")
 
 
 if __name__ == "__main__":

@@ -4,10 +4,10 @@ Interactive 3D scene viewer and editor backed by **Blender** and served from mac
 
 ## Roadmap
 
-1. **Stage 1 — Headset Scene Viewer (Current):** Blender `.blend` → `.glb` export pipeline, local HTTPS Mac dev server with live scene hot-reload, desktop preview, and Meta Quest 3 WebXR (`Enter VR` + `Enter Passthrough`, 6DOF walking + thumbstick locomotion).
-2. **Stage 2 — Pointing, Gaze & Spatial Notes:** Raycast object selection (controller/hand/gaze), floating 3D comment pins anchored to Blender objects or world points, saved locally on the Mac.
-3. **Stage 3 — Voice Dictation:** Mic capture in-headset + transcription attached to the selected/gazed object.
-4. **Stage 4 — Live Blender Editing Loop:** Turn dictated notes into Blender Python (`bpy`) edits, re-export `.glb`, and hot-swap live in the headset.
+1. **Stage 1 — Headset Scene Viewer (Done):** Blender `.blend` → `.glb` export pipeline, local HTTPS Mac dev server with live scene hot-reload, desktop preview, and Meta Quest 3 WebXR (`Enter VR` + `Enter Passthrough`, 6DOF walking + thumbstick locomotion).
+2. **Stage 2 — Pointing, Gaze & Spatial Notes (Done):** Raycast object selection (hand pinch, controller trigger, gaze, desktop click), floating 3D comment bubbles anchored to Blender objects, deduplicated per object, persisted locally on the Mac.
+3. **Stage 3 — Local Voice Dictation (Done):** Headset mic capture with automatic silence detection + local Apple Silicon `whisper-cpp` transcription (~0.3 s).
+4. **Stage 4 — Live Astra Editing, Resolve & Undo (Done):** Dictated comments are sent via `amp -x --model openai/gpt-6-astra` to generate Blender `bpy` edits applied to `scenes/active.blend`, hot-reloading the live scene in Quest 3 with tappable 3D **`✓ Resolve`** and **`↩ Undo`** pills backed by `.history/` `.blend` snapshots.
 5. **Stage 5 — Apple Vision Pro Support:** Tune Safari WebXR transient-pointer (gaze + pinch) and optional USDZ export.
 
 ## Quick Start (Stage 1)

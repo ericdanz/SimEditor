@@ -1,7 +1,11 @@
 import './styles.css';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
-import { CommentBubbleManager, formatObjectName } from './commentBubbles';
+import {
+  type BubbleActionTarget,
+  CommentBubbleManager,
+  formatObjectName,
+} from './commentBubbles';
 import { DesktopControls } from './desktopControls';
 import { ObjectMarker } from './objectMarker';
 import { SceneManager } from './sceneLoader';
@@ -15,12 +19,14 @@ const VR_BACKGROUND_COLOR = new THREE.Color('#131722');
 const appRoot = document.getElementById('app')!;
 const statusEl = document.getElementById('scene-status')!;
 const metaEl = document.getElementById('scene-meta')!;
+const autoApplyBtn = document.getElementById('btn-auto-apply') as HTMLButtonElement;
 const voiceToggleBtn = document.getElementById('btn-voice-toggle') as HTMLButtonElement;
 const enterVrBtn = document.getElementById('btn-enter-vr') as HTMLButtonElement;
 const enterArBtn = document.getElementById('btn-enter-ar') as HTMLButtonElement;
 const notesToggleBtn = document.getElementById('btn-notes-toggle') as HTMLButtonElement;
 const notesPanel = document.getElementById('notes-panel') as HTMLElement;
 const notesListEl = document.getElementById('notes-list') as HTMLElement;
+const undoSceneBtn = document.getElementById('btn-undo-scene') as HTMLButtonElement;
 const clearNotesBtn = document.getElementById('btn-clear-notes') as HTMLButtonElement;
 
 // 1. Renderer configured for crisp PBR + Quest 3 WebXR (VR & Passthrough AR)
@@ -68,9 +74,24 @@ scene.add(lampFill);
 
 const grid = new THREE.GridHelper(20, 20, 0x2c3445, 0x1d2330);
 grid.position.y = -0.002;
+let gridEnabled = new URLSearchParams(window.location.search).get('grid') === '1';
+grid.visible = gridEnabled;
 scene.add(grid);
 
-// 3. Camera, XR Rig, Controls, Scene Loader, Bubbles, and Local Voice Dictation
+window.addEventListener('keydown', (event) => {
+  if (
+    document.activeElement instanceof HTMLInputElement ||
+    document.activeElement instanceof HTMLTextAreaElement
+  ) {
+    return;
+  }
+  if (event.code === 'KeyG') {
+    gridEnabled = !gridEnabled;
+    grid.visible = gridEnabled && activeMode !== 'immersive-ar';
+  }
+});
+
+// 3. Camera, XR Rig, Controls, Scene Loader, Bubbles, Voice, and Astra Editor
 const camera = new THREE.PerspectiveCamera(
   65,
   window.innerWidth / window.innerHeight,
@@ -83,7 +104,19 @@ const commentBubbles = new CommentBubbleManager(scene);
 
 let whisperReady = false;
 let voiceEnabled = true;
+let editorReady = false;
+let autoApplyEnabled = true;
 let activeDictationNoteId: string | null = null;
+
+function updateAutoApplyButton(): void {
+  if (!editorReady) {
+    autoApplyBtn.textContent = 'Astra: Unavailable';
+    autoApplyBtn.disabled = true;
+    return;
+  }
+  autoApplyBtn.disabled = false;
+  autoApplyBtn.textContent = autoApplyEnabled ? 'Auto-Apply: On' : 'Auto-Apply: Off';
+}
 
 function updateVoiceButton(): void {
   voiceToggleBtn.classList.remove('btn-recording', 'btn-transcribing');
@@ -120,16 +153,71 @@ const voiceRecorder = new VoiceRecorder({
   },
 });
 
-async function checkWhisperStatus(): Promise<void> {
+async function checkBackendStatus(): Promise<void> {
   try {
-    const res = await fetch('/api/transcribe/status');
-    if (!res.ok) return;
-    const data = (await res.json()) as { ready?: boolean; model?: string };
-    whisperReady = Boolean(data.ready);
+    const [whisperRes, editorRes] = await Promise.all([
+      fetch('/api/transcribe/status').catch(() => null),
+      fetch('/api/editor/status').catch(() => null),
+    ]);
+
+    if (whisperRes?.ok) {
+      const data = (await whisperRes.json()) as { ready?: boolean };
+      whisperReady = Boolean(data.ready);
+    }
+    if (editorRes?.ok) {
+      const data = (await editorRes.json()) as { ready?: boolean };
+      editorReady = Boolean(data.ready);
+    }
   } catch {
-    whisperReady = false;
+    // Keep defaults
   }
   updateVoiceButton();
+  updateAutoApplyButton();
+}
+
+async function applyNoteWithFeedback(noteId: string): Promise<void> {
+  const note = commentBubbles.allNotes.find((n) => n.id === noteId);
+  const label = note ? `#${note.number} ${formatObjectName(note.objectName)}` : 'note';
+  setStatus(`Sending ${label} to Astra…`);
+
+  const result = await commentBubbles.applyNote(noteId);
+  if (result.ok) {
+    setStatus(`Applied ${label}: ${result.summary ?? 'Scene updated'}`);
+  } else {
+    setStatus(`Edit failed for ${label}: ${result.error}`, true);
+  }
+}
+
+async function handleActionPill(target: BubbleActionTarget): Promise<void> {
+  const note = commentBubbles.allNotes.find((n) => n.id === target.noteId);
+  const label = note ? `#${note.number} ${formatObjectName(note.objectName)}` : 'note';
+
+  if (target.action === 'resolve') {
+    const ok = await commentBubbles.resolveNote(target.noteId);
+    if (ok) setStatus(`Resolved ${label}`);
+    return;
+  }
+
+  if (target.action === 'undo') {
+    setStatus(`Undoing ${label}…`);
+    const result = await commentBubbles.undoNote(target.noteId);
+    if (result.ok) {
+      setStatus(`Undid scene change for ${label}`);
+    } else {
+      setStatus(`Undo failed: ${result.error}`, true);
+    }
+    return;
+  }
+
+  if (target.action === 'apply') {
+    await applyNoteWithFeedback(target.noteId);
+    return;
+  }
+
+  if (target.action === 'dismiss') {
+    await commentBubbles.deleteNote(target.noteId);
+    setStatus(`Dismissed ${label}`);
+  }
 }
 
 async function dictateForNote(note: SceneNote): Promise<void> {
@@ -140,9 +228,11 @@ async function dictateForNote(note: SceneNote): Promise<void> {
   const label = formatObjectName(note.objectName);
   setStatus(`Listening for #${note.number} ${label}…`);
 
+  let transcribedText = '';
   try {
     const result = await voiceRecorder.recordAndTranscribe();
     if (result && result.text) {
+      transcribedText = result.text;
       await commentBubbles.updateNoteText(note.id, result.text);
       setStatus(`#${note.number} ${label}: "${result.text}" (${result.durationMs}ms)`);
     } else {
@@ -158,7 +248,16 @@ async function dictateForNote(note: SceneNote): Promise<void> {
     }
     updateVoiceButton();
   }
+
+  if (transcribedText && autoApplyEnabled && editorReady) {
+    await applyNoteWithFeedback(note.id);
+  }
 }
+
+autoApplyBtn.addEventListener('click', () => {
+  autoApplyEnabled = !autoApplyEnabled;
+  updateAutoApplyButton();
+});
 
 voiceToggleBtn.addEventListener('click', () => {
   if (voiceRecorder.isRecording) {
@@ -192,6 +291,9 @@ const desktopControls = new DesktopControls(camera, renderer.domElement);
 
 let baseMetaText = '';
 let hoveredObjectLabel: string | null = null;
+let sceneSpawnPos = new THREE.Vector3(0, 0, 2.3);
+let sceneSpawnYaw = 0;
+let initialSceneLoaded = false;
 
 function renderMetaLine(): void {
   if (hoveredObjectLabel) {
@@ -209,16 +311,17 @@ objectMarker = new ObjectMarker({
   bubbles: commentBubbles,
   xrLocomotion,
   onBeforeMark: () => {
-    // Pinching/clicking again while recording finishes dictation early
     if (voiceRecorder.isRecording) {
       voiceRecorder.stopRecording();
       return true;
     }
-    // Ignore accidental marks while Whisper is actively transcribing (~300ms)
     if (voiceRecorder.currentPhase === 'transcribing') {
       return true;
     }
     return false;
+  },
+  onActionPillSelected: (target) => {
+    void handleActionPill(target);
   },
   onMarked: (note) => {
     if (voiceEnabled && whisperReady) {
@@ -242,7 +345,7 @@ function renderNotesList(notes: SceneNote[]): void {
     const empty = document.createElement('div');
     empty.className = 'notes-empty';
     empty.textContent =
-      'Pinch an object in Quest 3 or click any object on desktop, then speak your comment.';
+      'Pinch an object in Quest 3 or click any object on desktop, then speak what to change.';
     notesListEl.appendChild(empty);
     return;
   }
@@ -266,7 +369,7 @@ function renderNotesList(notes: SceneNote[]): void {
     const delBtn = document.createElement('button');
     delBtn.className = 'note-delete';
     delBtn.type = 'button';
-    delBtn.title = 'Delete note';
+    delBtn.title = 'Dismiss note';
     delBtn.textContent = '×';
     delBtn.addEventListener('click', () => void commentBubbles.deleteNote(note.id));
 
@@ -276,7 +379,8 @@ function renderNotesList(notes: SceneNote[]): void {
     input.className = 'note-input';
     input.type = 'text';
     input.value = note.text;
-    input.placeholder = 'Add comment…';
+    input.placeholder = 'Describe change…';
+    input.disabled = note.status === 'applying';
     input.addEventListener('change', () => {
       void commentBubbles.updateNoteText(note.id, input.value);
     });
@@ -287,6 +391,63 @@ function renderNotesList(notes: SceneNote[]): void {
     });
 
     card.append(top, input);
+
+    if (note.status === 'applying') {
+      const summary = document.createElement('div');
+      summary.className = 'note-summary applying';
+      summary.textContent = 'Astra is editing the scene…';
+      card.appendChild(summary);
+    } else if (note.status === 'applied' && note.lastSummary) {
+      const summary = document.createElement('div');
+      summary.className = 'note-summary';
+      summary.textContent = `✓ ${note.lastSummary}`;
+      card.appendChild(summary);
+    } else if (note.status === 'error' && note.lastError) {
+      const summary = document.createElement('div');
+      summary.className = 'note-summary error';
+      summary.textContent = `Error: ${note.lastError}`;
+      card.appendChild(summary);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'note-actions';
+
+    if (note.status === 'applied') {
+      const resolveBtn = document.createElement('button');
+      resolveBtn.className = 'note-btn note-btn-resolve';
+      resolveBtn.type = 'button';
+      resolveBtn.textContent = '✓ Resolve';
+      resolveBtn.addEventListener('click', () =>
+        void handleActionPill({ noteId: note.id, action: 'resolve' })
+      );
+
+      const undoBtn = document.createElement('button');
+      undoBtn.className = 'note-btn note-btn-undo';
+      undoBtn.type = 'button';
+      undoBtn.textContent = '↩ Undo';
+      undoBtn.addEventListener('click', () =>
+        void handleActionPill({ noteId: note.id, action: 'undo' })
+      );
+
+      actions.append(resolveBtn, undoBtn);
+    } else {
+      const applyBtn = document.createElement('button');
+      applyBtn.className = 'note-btn note-btn-apply';
+      applyBtn.type = 'button';
+      applyBtn.disabled = !editorReady || note.status === 'applying';
+      applyBtn.textContent =
+        note.status === 'applying'
+          ? 'Applying…'
+          : note.status === 'error'
+            ? '↻ Retry Astra'
+            : '✦ Apply with Astra';
+      applyBtn.addEventListener('click', () =>
+        void handleActionPill({ noteId: note.id, action: 'apply' })
+      );
+      actions.appendChild(applyBtn);
+    }
+
+    card.appendChild(actions);
     notesListEl.appendChild(card);
   }
 }
@@ -295,6 +456,16 @@ commentBubbles.onChange(renderNotesList);
 
 notesToggleBtn.addEventListener('click', () => {
   notesPanel.hidden = !notesPanel.hidden;
+});
+
+undoSceneBtn.addEventListener('click', async () => {
+  setStatus('Undoing last scene change…');
+  const res = await commentBubbles.undoLastSceneChange();
+  if (res.ok) {
+    setStatus('Restored previous scene snapshot');
+  } else {
+    setStatus(res.error || 'Nothing to undo', true);
+  }
 });
 
 clearNotesBtn.addEventListener('click', () => {
@@ -316,9 +487,22 @@ async function loadActiveScene(url: string, cacheBust = false): Promise<void> {
   setStatus(`Loading ${url}…`);
   try {
     const stats = await sceneManager.load(url, cacheBust);
+    commentBubbles.reanchorToScene(sceneManager.root);
+
+    if (stats.spawn) {
+      sceneSpawnPos.set(...stats.spawn.xrPosition);
+      sceneSpawnYaw = stats.spawn.xrYawRad;
+      desktopControls.setDefaultView(
+        new THREE.Vector3(...stats.spawn.desktopPosition),
+        new THREE.Vector3(...stats.spawn.desktopTarget),
+        !initialSceneLoaded && !renderer.xr.isPresenting
+      );
+    }
+    initialSceneLoaded = true;
+
     const filename = url.split('/').pop() ?? url;
     setStatus(`Loaded ${filename} — ready for headset`);
-    baseMetaText = `${stats.meshCount} meshes · ${stats.taggedCount} named · ${stats.size.x.toFixed(1)}×${stats.size.y.toFixed(1)}×${stats.size.z.toFixed(1)}m`;
+    baseMetaText = `${stats.meshCount} meshes · ${stats.size.x.toFixed(1)}×${stats.size.y.toFixed(1)}×${stats.size.z.toFixed(1)}m`;
     renderMetaLine();
   } catch (err) {
     console.error('[SimEditor] Failed to load scene:', err);
@@ -333,7 +517,7 @@ async function loadActiveScene(url: string, cacheBust = false): Promise<void> {
 
 void loadActiveScene(getRequestedSceneUrl());
 void commentBubbles.loadFromServer();
-void checkWhisperStatus();
+void checkBackendStatus();
 
 if (import.meta.hot) {
   import.meta.hot.on('simeditor:scene-updated', (payload: { url: string }) => {
@@ -363,7 +547,6 @@ async function startXRSession(mode: XRSessionMode): Promise<void> {
   }
 
   try {
-    // Request mic permission before entering VR so Quest Browser won't pop up a 2D prompt inside VR
     if (voiceEnabled && whisperReady && !voiceRecorder.hasMicPermission) {
       await voiceRecorder.warmUpPermission();
     }
@@ -377,7 +560,7 @@ async function startXRSession(mode: XRSessionMode): Promise<void> {
 
     camera.position.set(0, 0, 0);
     camera.rotation.set(0, 0, 0);
-    xrLocomotion.reset(new THREE.Vector3(0, 0, 2.3));
+    xrLocomotion.reset(sceneSpawnPos, sceneSpawnYaw);
     desktopControls.enabled = false;
     notesPanel.hidden = true;
 
@@ -387,7 +570,7 @@ async function startXRSession(mode: XRSessionMode): Promise<void> {
       renderer.setClearAlpha(0);
     } else {
       scene.background = VR_BACKGROUND_COLOR;
-      grid.visible = true;
+      grid.visible = gridEnabled;
       renderer.setClearAlpha(1);
     }
 
@@ -395,7 +578,7 @@ async function startXRSession(mode: XRSessionMode): Promise<void> {
       activeSession = null;
       activeMode = null;
       scene.background = VR_BACKGROUND_COLOR;
-      grid.visible = true;
+      grid.visible = gridEnabled;
       renderer.setClearAlpha(1);
       desktopControls.enabled = true;
       desktopControls.reset();
@@ -489,6 +672,7 @@ renderer.setAnimationLoop(() => {
     desktopControls.update(delta);
   }
   objectMarker?.update();
-  commentBubbles.update(delta);
+  const activeCamera = renderer.xr.isPresenting ? renderer.xr.getCamera() : camera;
+  commentBubbles.update(delta, activeCamera);
   renderer.render(scene, camera);
 });

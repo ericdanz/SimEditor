@@ -33,6 +33,14 @@ export class DesktopControls {
     this.controls.enabled = value;
   }
 
+  setDefaultView(pos: THREE.Vector3, target: THREE.Vector3, applyNow = true): void {
+    this.defaultPos.copy(pos);
+    this.defaultTarget.copy(target);
+    if (applyNow) {
+      this.reset();
+    }
+  }
+
   reset(): void {
     this.camera.position.copy(this.defaultPos);
     this.controls.target.copy(this.defaultTarget);

@@ -136,9 +136,9 @@ export class XRLocomotion {
     slot.rayMaterial.opacity = hovering ? 0.92 : 0.42;
   }
 
-  reset(position = new THREE.Vector3(0, 0, 2.3)): void {
+  reset(position = new THREE.Vector3(0, 0, 2.3), yawRad = 0): void {
     this.rig.position.copy(position);
-    this.rig.rotation.set(0, 0, 0);
+    this.rig.rotation.set(0, yawRad, 0);
   }
 
   update(deltaSeconds: number): void {

@@ -13,7 +13,8 @@
     "cert:regen": "node scripts/ensure-cert.mjs --force",
     "whisper:setup": "node scripts/setup-whisper.mjs",
     "scene:starter": "node scripts/run-blender.mjs blender/create_starter_scene.py",
-    "scene:export": "node scripts/run-blender.mjs blender/export_glb.py"
+    "scene:export": "node scripts/run-blender.mjs blender/export_glb.py",
+    "scene:apply": "node scripts/run-blender.mjs blender/apply_patch.py"
   },
   "dependencies": {
     "three": "^0.175.0"

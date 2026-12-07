@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { CommentBubbleManager } from './commentBubbles';
+import type { BubbleActionTarget, CommentBubbleManager } from './commentBubbles';
 import { formatObjectName } from './commentBubbles';
 import type { CreateNoteInput, NoteSource, SceneNote } from './types';
 import type { XRLocomotion } from './xrLocomotion';
@@ -15,6 +15,12 @@ interface RayHitInfo {
   distance: number;
 }
 
+interface PillHitInfo {
+  mesh: THREE.Mesh;
+  target: BubbleActionTarget;
+  distance: number;
+}
+
 interface HighlightBackup {
   material: THREE.MeshStandardMaterial;
   emissive: THREE.Color;
@@ -24,11 +30,19 @@ interface HighlightBackup {
 const PINCH_COOLDOWN_MS = 280;
 const MAX_PICK_DISTANCE = 14;
 
+const ACTION_LABELS: Record<BubbleActionTarget['action'], string> = {
+  resolve: '✓ Resolve',
+  undo: '↩ Undo',
+  apply: '✦ Apply to Scene',
+  dismiss: '× Dismiss',
+};
+
 /**
- * Handles raycasting, hover reticle/highlighting, and placing 3D comment bubbles via:
+ * Handles raycasting against both 3D comment action pills (Resolve/Undo/Apply/Dismiss)
+ * and 3D scene objects via:
  * - Meta Quest 3 Hand Pinch (thumb + index finger -> WebXR `select`)
  * - Meta Quest 3 Controller Trigger (WebXR `select`)
- * - Head Gaze fallback (A/X button in VR or M/Space on desktop)
+ * - Head Gaze fallback (A/X button in VR or M on desktop)
  * - Desktop mouse click (short click without dragging)
  */
 export class ObjectMarker {
@@ -38,8 +52,9 @@ export class ObjectMarker {
   private readonly bubbles: CommentBubbleManager;
   private readonly xrLocomotion: XRLocomotion;
   private readonly onMarked?: (note: SceneNote) => void;
-  private readonly onHoverChanged?: (objectName: string | null) => void;
+  private readonly onHoverChanged?: (label: string | null) => void;
   private readonly onBeforeMark?: () => boolean;
+  private readonly onActionPillSelected?: (target: BubbleActionTarget) => void;
 
   private readonly raycaster = new THREE.Raycaster();
   private readonly tempMatrix = new THREE.Matrix4();
@@ -53,6 +68,7 @@ export class ObjectMarker {
   private readonly reticle: THREE.Group;
   private readonly lastMarkTimeBySlot = new Map<number, number>();
   private hoveredMesh: THREE.Mesh | null = null;
+  private hoveredPillLabel: string | null = null;
   private highlightBackups: HighlightBackup[] = [];
   private desktopPointerActive = false;
   private pointerDownPos = { x: 0, y: 0 };
@@ -66,9 +82,9 @@ export class ObjectMarker {
     bubbles: CommentBubbleManager;
     xrLocomotion: XRLocomotion;
     onMarked?: (note: SceneNote) => void;
-    onHoverChanged?: (objectName: string | null) => void;
-    /** Return true to consume the select/click action (e.g., to stop active voice recording). */
+    onHoverChanged?: (label: string | null) => void;
     onBeforeMark?: () => boolean;
+    onActionPillSelected?: (target: BubbleActionTarget) => void;
   }) {
     this.renderer = options.renderer;
     this.camera = options.camera;
@@ -78,10 +94,10 @@ export class ObjectMarker {
     this.onMarked = options.onMarked;
     this.onHoverChanged = options.onHoverChanged;
     this.onBeforeMark = options.onBeforeMark;
+    this.onActionPillSelected = options.onActionPillSelected;
 
     this.raycaster.far = MAX_PICK_DISTANCE;
 
-    // Glowing surface reticle ring + center dot
     this.reticle = new THREE.Group();
     this.reticle.name = 'SimEditor_HoverReticle';
     this.reticle.visible = false;
@@ -127,19 +143,26 @@ export class ObjectMarker {
         }
 
         const inputSource = (event.data as XRInputSource | undefined) ?? slot.inputSource;
-        const isHand = Boolean(inputSource?.hand);
-        const source: NoteSource = isHand ? 'hand-pinch' : 'controller-trigger';
-
-        // Raycast from pinching hand / controller; if it misses, fall back to head gaze
-        const hit = this.raycastFromObject(slot.controller) ?? this.raycastFromGaze();
-        if (!hit) return;
-
-        // Brief haptic feedback for Quest controllers
         const actuator = inputSource?.gamepad?.hapticActuators?.[0] as
           | { pulse?: (value: number, duration: number) => Promise<boolean> }
           | undefined;
-        actuator?.pulse?.(0.35, 35);
 
+        // Priority 1: Check if user pinched/pulled trigger on a 3D Resolve/Undo/Apply/Dismiss pill
+        const pillHit = this.raycastPillsFromObject(slot.controller);
+        if (pillHit) {
+          actuator?.pulse?.(0.4, 30);
+          this.playActionChime(pillHit.target.action);
+          this.onActionPillSelected?.(pillHit.target);
+          return;
+        }
+
+        // Priority 2: Mark the 3D scene object (controller/hand ray, fallback to head gaze)
+        const isHand = Boolean(inputSource?.hand);
+        const source: NoteSource = isHand ? 'hand-pinch' : 'controller-trigger';
+        const hit = this.raycastSceneFromObject(slot.controller) ?? this.raycastSceneFromGaze();
+        if (!hit) return;
+
+        actuator?.pulse?.(0.35, 35);
         void this.commitHit(hit, source);
       });
     }
@@ -159,7 +182,7 @@ export class ObjectMarker {
     dom.addEventListener('pointerleave', () => {
       this.desktopPointerActive = false;
       if (!this.renderer.xr.isPresenting) {
-        this.clearHover();
+        this.clearAllHover();
       }
     });
 
@@ -172,7 +195,6 @@ export class ObjectMarker {
       if (event.button !== 0 || this.renderer.xr.isPresenting) return;
       const dx = event.clientX - this.pointerDownPos.x;
       const dy = event.clientY - this.pointerDownPos.y;
-      // Ignore orbit drags
       if (Math.hypot(dx, dy) > 5) return;
 
       if (this.onBeforeMark?.()) {
@@ -183,7 +205,16 @@ export class ObjectMarker {
       this.pointerNdc.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
       this.pointerNdc.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
 
-      const hit = this.raycastFromPointer();
+      // Priority 1: Tappable 3D action pills
+      const pillHit = this.raycastPillsFromPointer();
+      if (pillHit) {
+        this.playActionChime(pillHit.target.action);
+        this.onActionPillSelected?.(pillHit.target);
+        return;
+      }
+
+      // Priority 2: Scene mesh
+      const hit = this.raycastSceneFromPointer();
       if (!hit) return;
       void this.commitHit(hit, 'desktop-click');
     });
@@ -205,61 +236,117 @@ export class ObjectMarker {
   }
 
   async markFromGaze(): Promise<SceneNote | null> {
-    const hit = this.raycastFromGaze();
+    const hit = this.raycastSceneFromGaze();
     if (!hit) return null;
     return this.commitHit(hit, 'gaze');
   }
 
   update(): void {
     if (this.renderer.xr.isPresenting) {
+      let bestPill: PillHitInfo | null = null;
       let bestHit: RayHitInfo | null = null;
       let anyActiveRay = false;
 
       for (const slot of this.xrLocomotion.slots) {
         if (!slot.inputSource) continue;
         anyActiveRay = true;
-        const hit = this.raycastFromObject(slot.controller);
+
+        const pillHit = this.raycastPillsFromObject(slot.controller);
+        if (pillHit) {
+          this.xrLocomotion.setRayVisual(slot.index, pillHit.distance, true);
+          if (!bestPill || pillHit.distance < bestPill.distance) {
+            bestPill = pillHit;
+          }
+          continue;
+        }
+
+        const hit = this.raycastSceneFromObject(slot.controller);
         this.xrLocomotion.setRayVisual(slot.index, hit ? hit.distance : null, Boolean(hit));
         if (hit && (!bestHit || hit.distance < bestHit.distance)) {
           bestHit = hit;
         }
       }
 
-      // If no hands or controllers are visible, fall back to subtle gaze targeting
+      if (bestPill) {
+        this.applyPillHover(bestPill);
+        return;
+      }
+
       if (!anyActiveRay) {
-        bestHit = this.raycastFromGaze();
+        bestHit = this.raycastSceneFromGaze();
       }
 
       if (bestHit) {
-        this.applyHover(bestHit);
+        this.bubbles.setHoveredPill(null);
+        this.hoveredPillLabel = null;
+        this.applySceneHover(bestHit);
       } else {
-        this.clearHover();
+        this.clearAllHover();
       }
       return;
     }
 
-    // Desktop hover preview
     if (this.desktopPointerActive) {
-      const hit = this.raycastFromPointer();
+      const pillHit = this.raycastPillsFromPointer();
+      if (pillHit) {
+        this.applyPillHover(pillHit);
+        return;
+      }
+
+      const hit = this.raycastSceneFromPointer();
       if (hit) {
-        this.applyHover(hit);
+        this.bubbles.setHoveredPill(null);
+        this.hoveredPillLabel = null;
+        this.applySceneHover(hit);
       } else {
-        this.clearHover();
+        this.clearAllHover();
       }
     }
   }
 
-  private raycastFromObject(originObj: THREE.Object3D): RayHitInfo | null {
+  private setRayFromObject(originObj: THREE.Object3D): void {
     originObj.updateWorldMatrix(true, false);
     this.tempMatrix.identity().extractRotation(originObj.matrixWorld);
     this.tempOrigin.setFromMatrixPosition(originObj.matrixWorld);
     this.tempDirection.set(0, 0, -1).applyMatrix4(this.tempMatrix).normalize();
-
     this.raycaster.set(this.tempOrigin, this.tempDirection);
+  }
+
+  private raycastPillsFromObject(originObj: THREE.Object3D): PillHitInfo | null {
+    this.setRayFromObject(originObj);
+    return this.intersectPills();
+  }
+
+  private raycastPillsFromPointer(): PillHitInfo | null {
+    this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+    return this.intersectPills();
+  }
+
+  private intersectPills(): PillHitInfo | null {
+    const pillMeshes = this.bubbles.getActionPillMeshes();
+    if (pillMeshes.length === 0) return null;
+
+    const hits = this.raycaster.intersectObjects(pillMeshes, false);
+    for (const hit of hits) {
+      if (!(hit.object instanceof THREE.Mesh)) continue;
+      const target = this.bubbles.getActionForMesh(hit.object);
+      if (target) {
+        return {
+          mesh: hit.object,
+          target,
+          distance: hit.distance,
+        };
+      }
+    }
+    return null;
+  }
+
+  private raycastSceneFromObject(originObj: THREE.Object3D): RayHitInfo | null {
+    this.setRayFromObject(originObj);
     return this.intersectScene();
   }
 
-  private raycastFromGaze(): RayHitInfo | null {
+  private raycastSceneFromGaze(): RayHitInfo | null {
     const activeCam = this.renderer.xr.isPresenting ? this.renderer.xr.getCamera() : this.camera;
     activeCam.getWorldPosition(this.tempOrigin);
     activeCam.getWorldDirection(this.tempDirection);
@@ -267,7 +354,7 @@ export class ObjectMarker {
     return this.intersectScene();
   }
 
-  private raycastFromPointer(): RayHitInfo | null {
+  private raycastSceneFromPointer(): RayHitInfo | null {
     this.raycaster.setFromCamera(this.pointerNdc, this.camera);
     return this.intersectScene();
   }
@@ -322,8 +409,24 @@ export class ObjectMarker {
     return mesh;
   }
 
-  private applyHover(hit: RayHitInfo): void {
-    // Snap reticle flush to hit surface normal
+  private applyPillHover(hit: PillHitInfo): void {
+    this.reticle.visible = false;
+    if (this.hoveredMesh) {
+      this.restoreHighlight();
+      this.hoveredMesh = null;
+    }
+    this.bubbles.setHoveredPill(hit.mesh);
+    this.renderer.domElement.style.cursor = 'pointer';
+
+    const label = ACTION_LABELS[hit.target.action];
+    if (this.hoveredPillLabel !== label) {
+      this.hoveredPillLabel = label;
+      this.onHoverChanged?.(label);
+    }
+  }
+
+  private applySceneHover(hit: RayHitInfo): void {
+    this.renderer.domElement.style.cursor = 'crosshair';
     this.reticle.visible = true;
     this.reticle.position.copy(hit.point).addScaledVector(hit.normal, 0.008);
     this.reticle.quaternion.setFromUnitVectors(this.lookUp, hit.normal);
@@ -348,11 +451,22 @@ export class ObjectMarker {
     this.onHoverChanged?.(formatObjectName(hit.objectName));
   }
 
-  private clearHover(): void {
+  private clearAllHover(): void {
+    this.renderer.domElement.style.cursor = 'default';
     this.reticle.visible = false;
+    this.bubbles.setHoveredPill(null);
+    let changed = false;
+
     if (this.hoveredMesh) {
       this.restoreHighlight();
       this.hoveredMesh = null;
+      changed = true;
+    }
+    if (this.hoveredPillLabel) {
+      this.hoveredPillLabel = null;
+      changed = true;
+    }
+    if (changed) {
       this.onHoverChanged?.(null);
     }
   }
@@ -366,7 +480,7 @@ export class ObjectMarker {
   }
 
   private async commitHit(hit: RayHitInfo, source: NoteSource): Promise<SceneNote | null> {
-    this.playConfirmChime();
+    this.playTone(580, 880, 0.11);
 
     const localPos = hit.targetObject.worldToLocal(hit.point.clone());
     const payload: CreateNoteInput = {
@@ -398,8 +512,19 @@ export class ObjectMarker {
     return created;
   }
 
-  /** Subtle spatial-UI pop sound when placing a comment bubble. */
-  private playConfirmChime(): void {
+  private playActionChime(action: BubbleActionTarget['action']): void {
+    if (action === 'resolve') {
+      this.playTone(660, 1046, 0.14);
+    } else if (action === 'undo') {
+      this.playTone(540, 360, 0.14);
+    } else if (action === 'apply') {
+      this.playTone(480, 740, 0.13);
+    } else {
+      this.playTone(420, 320, 0.09);
+    }
+  }
+
+  private playTone(startHz: number, endHz: number, durationSec: number): void {
     try {
       const AudioContextCtor =
         window.AudioContext ||
@@ -417,19 +542,19 @@ export class ObjectMarker {
       const gain = this.audioCtx.createGain();
 
       osc.type = 'sine';
-      osc.frequency.setValueAtTime(580, now);
-      osc.frequency.exponentialRampToValueAtTime(880, now + 0.08);
+      osc.frequency.setValueAtTime(startHz, now);
+      osc.frequency.exponentialRampToValueAtTime(endHz, now + durationSec * 0.7);
 
       gain.gain.setValueAtTime(0.001, now);
       gain.gain.linearRampToValueAtTime(0.08, now + 0.012);
-      gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.12);
+      gain.gain.exponentialRampToValueAtTime(0.0008, now + durationSec);
 
       osc.connect(gain);
       gain.connect(this.audioCtx.destination);
       osc.start(now);
-      osc.stop(now + 0.13);
+      osc.stop(now + durationSec + 0.01);
     } catch {
-      // Audio feedback is optional
+      // Optional audio feedback
     }
   }
 }

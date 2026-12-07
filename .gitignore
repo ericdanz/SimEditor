@@ -8,13 +8,20 @@ dist/
 .certs/
 .models/
 
-# Blender backup files
+# Blender backup & Python cache files
 *.blend1
 *.blend2
+__pycache__/
+*.pyc
 
-# Generated runtime scene & session notes
+# Generated runtime scene, local imported scenes, working blend, manifest, history & session notes
 public/scenes/active.glb
+public/scenes/active.meta.json
+scenes/active.blend
+scenes/scene_manifest.json
 scenes/notes.json
+scenes/local/
+.history/
 
 # macOS / Editor
 .DS_Store
