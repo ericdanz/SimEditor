@@ -15,6 +15,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
+import sim_helpers
 from scene_utils import export_glb_and_manifest
 
 
@@ -68,6 +69,17 @@ def main():
         "Vector": mathutils.Vector,
         "Euler": mathutils.Euler,
         "Matrix": mathutils.Matrix,
+        "sim_helpers": sim_helpers,
+        "normalize_name": sim_helpers.normalize_name,
+        "find_obj": sim_helpers.find_obj,
+        "find_siblings": sim_helpers.find_siblings,
+        "world_bbox": sim_helpers.world_bbox,
+        "move_world_delta": sim_helpers.move_world_delta,
+        "place_on_z": sim_helpers.place_on_z,
+        "scale_keep_bottom": sim_helpers.scale_keep_bottom,
+        "make_unique_material": sim_helpers.make_unique_material,
+        "set_pbr": sim_helpers.set_pbr,
+        "create_material": sim_helpers.create_material,
     }
 
     try:

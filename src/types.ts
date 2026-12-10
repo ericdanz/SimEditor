@@ -5,11 +5,15 @@ export interface SceneNote {
   id: string;
   number: number;
   objectName: string;
+  blenderName?: string;
   simId?: string;
   simCategory?: string;
   worldPosition: [number, number, number];
   surfaceNormal: [number, number, number];
   localPosition?: [number, number, number];
+  cameraPosition?: [number, number, number];
+  cameraForward?: [number, number, number];
+  cameraRight?: [number, number, number];
   text: string;
   source: NoteSource;
   status: NoteStatus;
@@ -21,11 +25,15 @@ export interface SceneNote {
 
 export interface CreateNoteInput {
   objectName: string;
+  blenderName?: string;
   simId?: string;
   simCategory?: string;
   worldPosition: [number, number, number];
   surfaceNormal: [number, number, number];
   localPosition?: [number, number, number];
+  cameraPosition?: [number, number, number];
+  cameraForward?: [number, number, number];
+  cameraRight?: [number, number, number];
   text?: string;
   source: NoteSource;
 }

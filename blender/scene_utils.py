@@ -95,13 +95,62 @@ def compute_spawn_meta() -> dict:
     }
 
 
+def _describe_material(mat) -> dict:
+    mat_info = {"name": mat.name, "users": mat.users}
+    if mat.node_tree:
+        bsdf = mat.node_tree.nodes.get("Principled BSDF")
+        if bsdf is None:
+            bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+        if bsdf:
+            if "Base Color" in bsdf.inputs:
+                sock = bsdf.inputs["Base Color"]
+                mat_info["base_color_rgba"] = _round_vec(sock.default_value, 3)
+                if sock.is_linked:
+                    src = sock.links[0].from_node
+                    mat_info["base_color_linked"] = src.type
+            if "Roughness" in bsdf.inputs:
+                sock = bsdf.inputs["Roughness"]
+                mat_info["roughness"] = round(float(sock.default_value), 3)
+                if sock.is_linked:
+                    mat_info["roughness_linked"] = sock.links[0].from_node.type
+            if "Metallic" in bsdf.inputs:
+                sock = bsdf.inputs["Metallic"]
+                mat_info["metallic"] = round(float(sock.default_value), 3)
+                if sock.is_linked:
+                    mat_info["metallic_linked"] = sock.links[0].from_node.type
+            if "Emission Strength" in bsdf.inputs:
+                mat_info["emission_strength"] = round(
+                    float(bsdf.inputs["Emission Strength"].default_value), 3
+                )
+            if "Normal" in bsdf.inputs and bsdf.inputs["Normal"].is_linked:
+                mat_info["normal_linked"] = bsdf.inputs["Normal"].links[0].from_node.type
+
+        image_textures = []
+        non_trivial_nodes = set()
+        for node in mat.node_tree.nodes:
+            if node.type not in ("BSDF_PRINCIPLED", "OUTPUT_MATERIAL"):
+                non_trivial_nodes.add(node.type)
+            if node.type == "TEX_IMAGE" and getattr(node, "image", None) is not None:
+                image_textures.append(node.image.name)
+        if non_trivial_nodes:
+            mat_info["shader_nodes"] = sorted(non_trivial_nodes)
+        if image_textures:
+            mat_info["image_textures"] = sorted(set(image_textures))
+    return mat_info
+
+
 def extract_scene_manifest() -> dict:
-    """Build a JSON manifest of all visible mesh objects and PBR materials."""
+    """Build a JSON manifest of all visible mesh objects, collections, and PBR materials."""
     objects = []
+    hidden_meshes = []
+    collection_bounds = {}
     depsgraph = bpy.context.evaluated_depsgraph_get()
 
     for obj in sorted(bpy.data.objects, key=lambda o: o.name):
-        if obj.type != "MESH" or obj.hide_viewport:
+        if obj.type != "MESH":
+            continue
+        if obj.hide_viewport:
+            hidden_meshes.append(obj.name)
             continue
 
         eval_obj = obj.evaluated_get(depsgraph)
@@ -116,48 +165,82 @@ def extract_scene_manifest() -> dict:
         center_b = Vector(((min_x + max_x) / 2.0, (min_y + max_y) / 2.0, (min_z + max_z) / 2.0))
         three_center = [center_b.x, center_b.z, -center_b.y]
 
-        materials = []
-        for mat in obj.data.materials:
-            if mat is None:
-                continue
-            mat_info = {"name": mat.name, "users": mat.users}
-            if mat.node_tree:
-                bsdf = mat.node_tree.nodes.get("Principled BSDF")
-                if bsdf:
-                    if "Base Color" in bsdf.inputs:
-                        mat_info["base_color_rgba"] = _round_vec(
-                            bsdf.inputs["Base Color"].default_value, 3
-                        )
-                    if "Roughness" in bsdf.inputs:
-                        mat_info["roughness"] = round(float(bsdf.inputs["Roughness"].default_value), 3)
-                    if "Metallic" in bsdf.inputs:
-                        mat_info["metallic"] = round(float(bsdf.inputs["Metallic"].default_value), 3)
-                    if "Emission Strength" in bsdf.inputs:
-                        mat_info["emission_strength"] = round(
-                            float(bsdf.inputs["Emission Strength"].default_value), 3
-                        )
-            materials.append(mat_info)
+        materials = [_describe_material(mat) for mat in obj.data.materials if mat is not None]
+        collections = [c.name for c in obj.users_collection]
 
-        objects.append(
-            {
-                "name": obj.name,
-                "sim_id": obj.get("sim_id"),
-                "sim_category": obj.get("sim_category"),
-                "blender_location": _round_vec(obj.location),
-                "blender_rotation_deg": _round_vec([r * 57.2957795 for r in obj.rotation_euler], 2),
-                "dimensions": _round_vec([max_x - min_x, max_y - min_y, max_z - min_z]),
-                "world_bbox_min": _round_vec([min_x, min_y, min_z]),
-                "world_bbox_max": _round_vec([max_x, max_y, max_z]),
-                "three_world_center": _round_vec(three_center),
-                "materials": materials,
-            }
-        )
+        for col_name in collections:
+            entry = collection_bounds.get(col_name)
+            if entry is None:
+                collection_bounds[col_name] = {
+                    "name": col_name,
+                    "object_count": 1,
+                    "min": [min_x, min_y, min_z],
+                    "max": [max_x, max_y, max_z],
+                }
+            else:
+                entry["object_count"] += 1
+                entry["min"] = [
+                    min(entry["min"][0], min_x),
+                    min(entry["min"][1], min_y),
+                    min(entry["min"][2], min_z),
+                ]
+                entry["max"] = [
+                    max(entry["max"][0], max_x),
+                    max(entry["max"][1], max_y),
+                    max(entry["max"][2], max_z),
+                ]
 
-    return {
+        obj_entry = {
+            "name": obj.name,
+            "sim_id": obj.get("sim_id"),
+            "sim_category": obj.get("sim_category"),
+            "parent": obj.parent.name if obj.parent else None,
+            "collections": collections,
+            "blender_location": _round_vec(obj.location),
+            "world_location": _round_vec(eval_obj.matrix_world.translation),
+            "blender_rotation_deg": _round_vec([r * 57.2957795 for r in obj.rotation_euler], 2),
+            "blender_scale": _round_vec(obj.scale),
+            "dimensions": _round_vec([max_x - min_x, max_y - min_y, max_z - min_z]),
+            "world_bbox_min": _round_vec([min_x, min_y, min_z]),
+            "world_bbox_max": _round_vec([max_x, max_y, max_z]),
+            "three_world_center": _round_vec(three_center),
+            "vertex_count": len(obj.data.vertices),
+            "materials": materials,
+        }
+        if obj.modifiers:
+            obj_entry["modifiers"] = [m.type for m in obj.modifiers]
+        objects.append(obj_entry)
+
+    collections_summary = [
+        {
+            "name": info["name"],
+            "object_count": info["object_count"],
+            "world_bbox_min": _round_vec(info["min"], 3),
+            "world_bbox_max": _round_vec(info["max"], 3),
+        }
+        for info in sorted(collection_bounds.values(), key=lambda c: c["name"])
+    ]
+
+    manifest = {
         "coordinate_system": "Blender Z-up (1 unit = 1 meter; X right, Y forward, Z up). Three.js (tx, ty, tz) maps to Blender (tx, -tz, ty).",
         "object_count": len(objects),
+        "collections": collections_summary,
         "objects": objects,
     }
+    if hidden_meshes:
+        manifest["hidden_object_count"] = len(hidden_meshes)
+        manifest["hidden_objects_sample"] = hidden_meshes[:40]
+    return manifest
+
+
+def _tag_exact_blender_names():
+    """Record exact Blender object names in custom properties so glTF export preserves them."""
+    for obj in bpy.data.objects:
+        if obj.type == "MESH":
+            try:
+                obj["sim_blender_name"] = obj.name
+            except Exception:
+                pass
 
 
 def export_glb_and_manifest(
@@ -168,6 +251,8 @@ def export_glb_and_manifest(
 ):
     os.makedirs(os.path.dirname(glb_path), exist_ok=True)
     os.makedirs(os.path.dirname(manifest_path), exist_ok=True)
+
+    _tag_exact_blender_names()
 
     bpy.ops.export_scene.gltf(
         filepath=glb_path,

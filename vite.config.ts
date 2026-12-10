@@ -7,6 +7,12 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { defineConfig, type Plugin, type ViteDevServer } from 'vite';
 import {
+  findFfmpegBinary,
+  findWhisperBinary,
+  getExtraCertHosts,
+  getLanIps,
+} from './scripts/platform-utils.mjs';
+import {
   applyNoteWithAstra,
   archiveResolvedNote,
   getEditorStatus,
@@ -26,11 +32,15 @@ interface StoredNote {
   id: string;
   number: number;
   objectName: string;
+  blenderName?: string;
   simId?: string;
   simCategory?: string;
   worldPosition: [number, number, number];
   surfaceNormal: [number, number, number];
   localPosition?: [number, number, number];
+  cameraPosition?: [number, number, number];
+  cameraForward?: [number, number, number];
+  cameraRight?: [number, number, number];
   text: string;
   source: string;
   status: 'open' | 'applying' | 'applied' | 'resolved' | 'error';
@@ -38,29 +48,6 @@ interface StoredNote {
   lastSummary?: string;
   lastError?: string;
   createdAt: string;
-}
-
-function getLanIps(): string[] {
-  const interfaces = os.networkInterfaces();
-  const ips: string[] = [];
-  for (const entries of Object.values(interfaces)) {
-    if (!entries) continue;
-    for (const entry of entries) {
-      if (entry.family === 'IPv4' && !entry.internal) {
-        ips.push(entry.address);
-      }
-    }
-  }
-  return ips;
-}
-
-function resolveBinary(envVar: string, candidates: string[]): string | null {
-  const fromEnv = process.env[envVar];
-  if (fromEnv && fs.existsSync(fromEnv)) return fromEnv;
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  return null;
 }
 
 function resolveWhisperModel(): string | null {
@@ -83,14 +70,8 @@ function resolveWhisperModel(): string | null {
 }
 
 function getWhisperSetup() {
-  const whisperBin = resolveBinary('WHISPER_BIN', [
-    '/opt/homebrew/bin/whisper-cli',
-    '/usr/local/bin/whisper-cli',
-  ]);
-  const ffmpegBin = resolveBinary('FFMPEG_BIN', [
-    '/opt/homebrew/bin/ffmpeg',
-    '/usr/local/bin/ffmpeg',
-  ]);
+  const whisperBin = findWhisperBinary();
+  const ffmpegBin = findFfmpegBinary();
   const modelPath = resolveWhisperModel();
   return {
     whisperBin,
@@ -98,6 +79,20 @@ function getWhisperSetup() {
     modelPath,
     ready: Boolean(whisperBin && ffmpegBin && modelPath),
   };
+}
+
+function getWhisperSetupHint(setup: ReturnType<typeof getWhisperSetup>): string {
+  const missing: string[] = [];
+  if (!setup.whisperBin) missing.push('whisper-cli');
+  if (!setup.ffmpegBin) missing.push('ffmpeg');
+  if (!setup.modelPath) missing.push('whisper model');
+
+  const installHint =
+    process.platform === 'darwin'
+      ? 'brew install whisper-cpp ffmpeg && npm run whisper:setup'
+      : 'install ffmpeg + whisper-cli (or set WHISPER_BIN/FFMPEG_BIN) and run npm run whisper:setup';
+
+  return `Missing ${missing.join(', ')} (${installHint})`;
 }
 
 function cleanWhisperText(raw: string): string {
@@ -262,8 +257,7 @@ function simEditorServerPlugin(): Plugin {
           const setup = getWhisperSetup();
           if (!setup.ready || !setup.whisperBin || !setup.ffmpegBin || !setup.modelPath) {
             sendJson(res, 503, {
-              error:
-                'Local Whisper not ready. Install whisper-cpp (brew install whisper-cpp) and run npm run whisper:setup.',
+              error: `Local Whisper not ready. ${getWhisperSetupHint(setup)}.`,
             });
             return;
           }
@@ -449,6 +443,10 @@ function simEditorServerPlugin(): Plugin {
               typeof body.objectName === 'string' && body.objectName.trim()
                 ? body.objectName.trim()
                 : 'Object';
+            const blenderName =
+              typeof body.blenderName === 'string' && body.blenderName.trim()
+                ? body.blenderName.trim()
+                : undefined;
             const simId =
               typeof body.simId === 'string' && body.simId.trim() ? body.simId.trim() : undefined;
             const simCategory =
@@ -462,6 +460,15 @@ function simEditorServerPlugin(): Plugin {
             const localPosition = Array.isArray(body.localPosition)
               ? (body.localPosition.slice(0, 3).map(Number) as [number, number, number])
               : undefined;
+            const cameraPosition = Array.isArray(body.cameraPosition)
+              ? (body.cameraPosition.slice(0, 3).map(Number) as [number, number, number])
+              : undefined;
+            const cameraForward = Array.isArray(body.cameraForward)
+              ? (body.cameraForward.slice(0, 3).map(Number) as [number, number, number])
+              : undefined;
+            const cameraRight = Array.isArray(body.cameraRight)
+              ? (body.cameraRight.slice(0, 3).map(Number) as [number, number, number])
+              : undefined;
             const incomingText =
               typeof body.text === 'string' && body.text.trim() ? body.text.trim() : undefined;
             const source = typeof body.source === 'string' ? body.source : 'desktop-click';
@@ -472,9 +479,13 @@ function simEditorServerPlugin(): Plugin {
             );
 
             if (existing) {
+              if (blenderName) existing.blenderName = blenderName;
               existing.worldPosition = worldPosition;
               existing.surfaceNormal = surfaceNormal;
               if (localPosition) existing.localPosition = localPosition;
+              if (cameraPosition) existing.cameraPosition = cameraPosition;
+              if (cameraForward) existing.cameraForward = cameraForward;
+              if (cameraRight) existing.cameraRight = cameraRight;
               if (incomingText) {
                 existing.text = incomingText;
                 existing.status = 'open';
@@ -495,11 +506,15 @@ function simEditorServerPlugin(): Plugin {
               id: crypto.randomUUID(),
               number: nextNumber,
               objectName,
+              blenderName,
               simId,
               simCategory,
               worldPosition,
               surfaceNormal,
               localPosition,
+              cameraPosition,
+              cameraForward,
+              cameraRight,
               text: incomingText ?? 'Marked for review',
               source,
               status: 'open',
@@ -561,32 +576,41 @@ function simEditorServerPlugin(): Plugin {
         const port = typeof address === 'object' && address ? address.port : 5173;
         const protocol = server.config.server.https ? 'https' : 'http';
         const ips = getLanIps();
+        const extraHosts = getExtraCertHosts();
         const whisper = getWhisperSetup();
         const editor = getEditorStatus();
+        const missingEditorDeps = [
+          !editor.ampBin && 'amp CLI',
+          !editor.blenderBin && 'Blender',
+          !editor.hasActiveBlend && 'scenes/active.blend',
+        ].filter(Boolean);
 
         console.log('\n  [SimEditor] Meta Quest 3 connection URLs:');
-        if (ips.length > 0) {
-          for (const ip of ips) {
-            console.log(`    Wi-Fi:  ${protocol}://${ip}:${port}`);
+        if (ips.length > 0 || extraHosts.dnsNames.length > 0 || extraHosts.ips.length > 0) {
+          for (const ip of new Set([...ips, ...extraHosts.ips])) {
+            console.log(`    Network: ${protocol}://${ip}:${port}`);
+          }
+          for (const host of extraHosts.dnsNames) {
+            console.log(`    Host:    ${protocol}://${host}:${port}`);
           }
         } else {
-          console.log(`    Local:  ${protocol}://localhost:${port}`);
+          console.log(`    Local:   ${protocol}://localhost:${port}`);
         }
         console.log(
-          `    USB:    adb reverse tcp:${port} tcp:${port}  ->  ${protocol}://localhost:${port}`
+          `    USB:     adb reverse tcp:${port} tcp:${port}  ->  ${protocol}://localhost:${port}`
         );
         console.log(
-          `    Voice:  ${
+          `    Voice:   ${
             whisper.ready
               ? `Local Whisper ready (${path.basename(whisper.modelPath!)})`
-              : 'Not configured (run brew install whisper-cpp && npm run whisper:setup)'
+              : `Not configured — ${getWhisperSetupHint(whisper)}`
           }`
         );
         console.log(
-          `    Astra:  ${
+          `    Astra:   ${
             editor.ready
               ? `Ready via amp CLI (${editor.model})`
-              : 'Not configured (check amp CLI and Blender)'
+              : `Not configured — missing ${missingEditorDeps.join(', ')}`
           }\n`
         );
       });
@@ -596,12 +620,14 @@ function simEditorServerPlugin(): Plugin {
 
 const useHttp = process.env.SIMEDITOR_HTTP === '1';
 const hasCerts = fs.existsSync(KEY_PATH) && fs.existsSync(CERT_PATH);
+const devPort = Number(process.env.SIMEDITOR_PORT || process.env.PORT || 5173);
+const previewPort = Number(process.env.SIMEDITOR_PREVIEW_PORT || 4173);
 
 export default defineConfig({
   plugins: [simEditorServerPlugin()],
   server: {
     host: true,
-    port: 5173,
+    port: devPort,
     strictPort: true,
     https:
       !useHttp && hasCerts
@@ -613,7 +639,7 @@ export default defineConfig({
   },
   preview: {
     host: true,
-    port: 4173,
+    port: previewPort,
     https:
       !useHttp && hasCerts
         ? {

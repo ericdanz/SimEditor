@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { getExtraCertHosts, getLanIps } from './platform-utils.mjs';
 
 const CERT_DIR = path.resolve(process.cwd(), '.certs');
 const KEY_PATH = path.join(CERT_DIR, 'dev-key.pem');
@@ -10,31 +11,67 @@ const CONFIG_PATH = path.join(CERT_DIR, 'openssl.cnf');
 
 const force = process.argv.includes('--force');
 
-if (!force && fs.existsSync(KEY_PATH) && fs.existsSync(CERT_PATH)) {
+function getDesiredSans() {
+  const dnsSet = new Set(['localhost']);
+  const hostname = os.hostname()?.trim();
+  if (hostname && hostname !== 'localhost') {
+    dnsSet.add(hostname);
+    if (!hostname.includes('.')) {
+      dnsSet.add(`${hostname}.local`);
+    }
+  }
+
+  const ipSet = new Set(['127.0.0.1', ...getLanIps()]);
+  const extra = getExtraCertHosts();
+  for (const host of extra.dnsNames) dnsSet.add(host);
+  for (const ip of extra.ips) ipSet.add(ip);
+
+  return {
+    dnsNames: [...dnsSet],
+    ips: [...ipSet],
+  };
+}
+
+function existingConfigCoversSans(configPath, desired) {
+  if (!fs.existsSync(configPath)) return false;
+  try {
+    const content = fs.readFileSync(configPath, 'utf8');
+    const existingDns = new Set();
+    const existingIps = new Set();
+    for (const line of content.split(/\r?\n/)) {
+      const dnsMatch = line.match(/^\s*DNS\.\d+\s*=\s*(.+?)\s*$/);
+      if (dnsMatch) existingDns.add(dnsMatch[1]);
+      const ipMatch = line.match(/^\s*IP\.\d+\s*=\s*(.+?)\s*$/);
+      if (ipMatch) existingIps.add(ipMatch[1]);
+    }
+    return (
+      desired.dnsNames.every((d) => existingDns.has(d)) &&
+      desired.ips.every((ip) => existingIps.has(ip))
+    );
+  } catch {
+    return false;
+  }
+}
+
+const desiredSans = getDesiredSans();
+
+if (
+  !force &&
+  fs.existsSync(KEY_PATH) &&
+  fs.existsSync(CERT_PATH) &&
+  existingConfigCoversSans(CONFIG_PATH, desiredSans)
+) {
   process.exit(0);
 }
 
-function getLanIps() {
-  const interfaces = os.networkInterfaces();
-  const ips = new Set();
-  for (const entries of Object.values(interfaces)) {
-    if (!entries) continue;
-    for (const entry of entries) {
-      if (entry.family === 'IPv4' && !entry.internal) {
-        ips.add(entry.address);
-      }
-    }
-  }
-  return [...ips];
-}
+const isRegenerating = !force && fs.existsSync(CERT_PATH);
 
 fs.mkdirSync(CERT_DIR, { recursive: true });
 
-const lanIps = getLanIps();
-const altNames = ['DNS.1 = localhost', 'IP.1 = 127.0.0.1'];
-lanIps.forEach((ip, index) => {
-  altNames.push(`IP.${index + 2} = ${ip}`);
-});
+const altNames = [
+  ...desiredSans.dnsNames.map((dns, index) => `DNS.${index + 1} = ${dns}`),
+  ...desiredSans.ips.map((ip, index) => `IP.${index + 1} = ${ip}`),
+];
 
 const opensslConfig = `[req]
 default_bits = 2048
@@ -77,10 +114,13 @@ try {
     ],
     { stdio: 'pipe' }
   );
+  const allSans = [...desiredSans.dnsNames, ...desiredSans.ips].join(', ');
   console.log(
-    `[SimEditor] Generated local HTTPS certificate in .certs/ (SANs: localhost, 127.0.0.1${
-      lanIps.length ? `, ${lanIps.join(', ')}` : ''
-    })`
+    `[SimEditor] ${
+      isRegenerating
+        ? 'Host IP/hostname changed — regenerated'
+        : 'Generated'
+    } local HTTPS certificate in .certs/ (SANs: ${allSans})`
   );
 } catch (error) {
   console.error('[SimEditor] Failed to generate HTTPS certificate via openssl:', error.message);

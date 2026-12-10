@@ -8,6 +8,7 @@ interface RayHitInfo {
   mesh: THREE.Mesh;
   targetObject: THREE.Object3D;
   objectName: string;
+  blenderName?: string;
   simId?: string;
   simCategory?: string;
   point: THREE.Vector3;
@@ -366,7 +367,13 @@ export class ObjectMarker {
 
       const mesh = hit.object;
       const target = this.resolveSemanticObject(mesh);
-      const objectName = target.name || mesh.name || 'Unnamed Object';
+      const blenderName =
+        typeof target.userData?.sim_blender_name === 'string'
+          ? target.userData.sim_blender_name
+          : typeof mesh.userData?.sim_blender_name === 'string'
+            ? mesh.userData.sim_blender_name
+            : undefined;
+      const objectName = blenderName || target.name || mesh.name || 'Unnamed Object';
       const simId =
         typeof target.userData?.sim_id === 'string' ? target.userData.sim_id : undefined;
       const simCategory =
@@ -385,6 +392,7 @@ export class ObjectMarker {
         mesh,
         targetObject: target,
         objectName,
+        blenderName,
         simId,
         simCategory,
         point: hit.point.clone(),
@@ -482,9 +490,18 @@ export class ObjectMarker {
   private async commitHit(hit: RayHitInfo, source: NoteSource): Promise<SceneNote | null> {
     this.playTone(580, 880, 0.11);
 
+    const activeCam = this.renderer.xr.isPresenting ? this.renderer.xr.getCamera() : this.camera;
+    const camPos = new THREE.Vector3();
+    const camQuat = new THREE.Quaternion();
+    activeCam.getWorldPosition(camPos);
+    activeCam.getWorldQuaternion(camQuat);
+    const camFwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camQuat).normalize();
+    const camRight = new THREE.Vector3(1, 0, 0).applyQuaternion(camQuat).normalize();
+
     const localPos = hit.targetObject.worldToLocal(hit.point.clone());
     const payload: CreateNoteInput = {
       objectName: hit.objectName,
+      blenderName: hit.blenderName,
       simId: hit.simId,
       simCategory: hit.simCategory,
       worldPosition: [
@@ -501,6 +518,21 @@ export class ObjectMarker {
         Number(localPos.x.toFixed(4)),
         Number(localPos.y.toFixed(4)),
         Number(localPos.z.toFixed(4)),
+      ],
+      cameraPosition: [
+        Number(camPos.x.toFixed(4)),
+        Number(camPos.y.toFixed(4)),
+        Number(camPos.z.toFixed(4)),
+      ],
+      cameraForward: [
+        Number(camFwd.x.toFixed(4)),
+        Number(camFwd.y.toFixed(4)),
+        Number(camFwd.z.toFixed(4)),
+      ],
+      cameraRight: [
+        Number(camRight.x.toFixed(4)),
+        Number(camRight.y.toFixed(4)),
+        Number(camRight.z.toFixed(4)),
       ],
       source,
     };

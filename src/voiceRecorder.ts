@@ -28,7 +28,7 @@ function pickSupportedMimeType(): string | undefined {
 
 /**
  * Captures short voice notes via MediaRecorder with Web Audio silence detection (VAD)
- * and sends them to the Mac's local /api/transcribe endpoint (whisper-cpp).
+ * and sends them to the server's local /api/transcribe endpoint (whisper-cpp).
  */
 export class VoiceRecorder {
   private readonly events: VoiceRecorderEvents;
